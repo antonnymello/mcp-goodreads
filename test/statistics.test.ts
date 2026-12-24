@@ -20,6 +20,7 @@ describe('calculateStatistics', () => {
       averageRating: 4.33,
       ratingDistribution: { '4': 2, '5': 1 },
       booksReadByYear: { '2024': 1, '2026': 2 },
+      totalAuthors: 2,
       topAuthors: [
         { author: 'Quill, Ada', booksRead: 2 },
         { author: 'Vale, Cora', booksRead: 1 },
@@ -35,6 +36,7 @@ describe('calculateStatistics', () => {
       averageRating: 5,
       booksWithoutReadDate: 1,
       booksReadByYear: { '2024': 1, '2026': 2 },
+      totalAuthors: 1,
     });
   });
 
@@ -42,12 +44,14 @@ describe('calculateStatistics', () => {
     expect(calculateStatistics([])).toMatchObject({ booksRead: 0, averageRating: null });
   });
 
-  it('lists at most ten authors', () => {
+  it('lists at most ten authors and reports the total author count', () => {
     const manyAuthors = Array.from({ length: 12 }, (_value, index) =>
       buildBook({ author: `Author ${index}` }),
     );
 
-    expect(calculateStatistics(manyAuthors).topAuthors).toHaveLength(10);
+    const stats = calculateStatistics(manyAuthors);
+    expect(stats.topAuthors).toHaveLength(10);
+    expect(stats.totalAuthors).toBe(12);
   });
 
   it('keeps half-star ratings in the distribution and the average', () => {

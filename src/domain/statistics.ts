@@ -10,6 +10,7 @@ export type ReadingStatistics = {
   averageRating: number | null;
   ratingDistribution: Record<string, number>;
   booksReadByYear: Record<string, number>;
+  totalAuthors: number;
   topAuthors: { author: string; booksRead: number }[];
 };
 
@@ -48,6 +49,7 @@ export const calculateStatistics = (books: Book[], year?: number): ReadingStatis
       ratings.length === 0 ? null : Math.round((sum(ratings) / ratings.length) * 100) / 100,
     ratingDistribution: Object.fromEntries(countBy(ratings, String)),
     booksReadByYear: Object.fromEntries(countBy(allReadBooks.flatMap(yearsRead), String)),
+    totalAuthors: authorCounts.size,
     topAuthors: [...authorCounts]
       .map(([author, booksRead]) => ({ author, booksRead }))
       .sort((left, right) => right.booksRead - left.booksRead)

@@ -40,7 +40,8 @@ const VERIFICATION_SELECTOR = [
   'input[name="otpCode"]',
   '#cvf-page-content',
 ].join(', ');
-const AUTH_ERROR_SELECTOR = '#auth-error-message-box, #auth-warning-message-box, .a-alert-error';
+const AUTH_ERROR_SELECTOR =
+  '#auth-error-message-box, #auth-warning-message-box, .a-alert-error:not(.aok-hidden)';
 const IGNORED_INPUT_TYPES = new Set(['submit', 'button', 'image', 'reset']);
 
 export type HttpResponseLike = {
