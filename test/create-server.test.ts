@@ -76,6 +76,10 @@ const connect = async (
     getLibrary: vi.fn<GoodreadsAccount['getLibrary']>(
       overrides.getLibrary ?? (async () => ({ status: 'ready', library }) as const),
     ),
+    addToWantToRead: vi.fn<GoodreadsAccount['addToWantToRead']>(
+      overrides.addToWantToRead ??
+        (async (bookId) => ({ status: 'added', bookId, shelf: 'to-read' }) as const),
+    ),
   };
   const catalog = {
     searchBooks: vi.fn<GoodreadsCatalog['searchBooks']>(
@@ -116,6 +120,15 @@ describe('MCP server', () => {
       goodreads_reading_stats: true,
       goodreads_search_catalog: true,
       goodreads_get_catalog_book: true,
+      goodreads_add_to_want_to_read: false,
+    });
+
+    const addTool = tools.find((tool) => tool.name === 'goodreads_add_to_want_to_read');
+    expect(addTool?.annotations).toEqual({
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
     });
   });
 
@@ -335,4 +348,92 @@ describe('MCP server', () => {
       { type: 'text', text: expect.stringContaining('goodreads_login') },
     ]);
   });
+
+  it('adds a book to want to read via goodreads_add_to_want_to_read', async () => {
+    const { account, call } = await connect();
+
+    const result = await call('goodreads_add_to_want_to_read', { book_id: '456' });
+
+    expect(account.addToWantToRead).toHaveBeenCalledWith('456');
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toEqual({
+      status: 'added',
+      bookId: '456',
+      shelf: 'to-read',
+      url: 'https://www.goodreads.com/book/show/456',
+      message: 'Added to your to-read shelf.',
+    });
+  });
+
+  it('reports already_on_shelf when the book is already in to-read', async () => {
+    const { call } = await connect({
+      addToWantToRead: async (bookId) => ({
+        status: 'already_on_shelf',
+        bookId,
+        shelf: 'to-read',
+        title: 'The Paper Lighthouse',
+      }),
+    });
+
+    const result = await call('goodreads_add_to_want_to_read', { book_id: '456' });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toEqual({
+      status: 'already_on_shelf',
+      bookId: '456',
+      shelf: 'to-read',
+      title: 'The Paper Lighthouse',
+      url: 'https://www.goodreads.com/book/show/456',
+      message: 'This book is already on your to-read shelf.',
+    });
+  });
+
+  it('returns an error when the book is already in another shelf of the library', async () => {
+    const { call } = await connect({
+      addToWantToRead: async (bookId) => ({
+        status: 'already_in_library',
+        bookId,
+        shelves: ['read', 'favorites'],
+        title: 'The Paper Lighthouse',
+      }),
+    });
+
+    const result = await call('goodreads_add_to_want_to_read', { book_id: '456' });
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toEqual([
+      {
+        type: 'text',
+        text: '"The Paper Lighthouse" is already in your library (read, favorites). Refused to move it to to-read.',
+      },
+    ]);
+  });
+
+  it('reports loading when goodreads_add_to_want_to_read is still loading the library', async () => {
+    const { call } = await connect({
+      addToWantToRead: async () => ({ status: 'loading', loadedBooks: 18 }),
+    });
+
+    const result = await call('goodreads_add_to_want_to_read', { book_id: '456' });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toEqual({
+      status: 'loading',
+      loadedBooks: 18,
+      message:
+        'The library is still loading to verify your shelves. Call goodreads_add_to_want_to_read again shortly.',
+    });
+  });
+
+  it.each([{ book_id: 'abc' }, { book_id: '' }, { book_id: '456', extra: true }, {}])(
+    'rejects invalid goodreads_add_to_want_to_read arguments: %o',
+    async (parameters) => {
+      const { account, call } = await connect();
+
+      const result = await call('goodreads_add_to_want_to_read', parameters);
+
+      expect(result.isError).toBe(true);
+      expect(account.addToWantToRead).not.toHaveBeenCalled();
+    },
+  );
 });

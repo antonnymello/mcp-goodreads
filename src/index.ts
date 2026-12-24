@@ -9,6 +9,7 @@ import { createGoodreadsAccount } from './goodreads/goodreads-account.js';
 import { deleteBrowserProfile, signInWithWindow } from './goodreads/goodreads-browser.js';
 import { createGoodreadsCatalog } from './goodreads/goodreads-catalog.js';
 import {
+  addBookToWantToRead,
   BOOKS_PER_PAGE,
   openHttpLibraryReader,
   signInWithCredentials,
@@ -51,6 +52,7 @@ const account = createGoodreadsAccount({
       pauseBetweenPagesMs: PAUSE_BETWEEN_PAGES_MS,
       onProgress,
     }),
+  addBookToWantToRead: (bookId) => addBookToWantToRead(bookId, { cookieStore }),
   now: Date.now,
   waitLimitMs: WAIT_LIMIT_MS,
   cacheLifetimeMs: CACHE_LIFETIME_MS,

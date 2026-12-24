@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { CookieStore } from '../src/goodreads/cookie-store.js';
 import {
   AccessBlockedError,
+  GoodreadsError,
   InvalidCredentialsError,
   NotSignedInError,
   UnexpectedPageError,
@@ -11,6 +12,7 @@ import {
   VerificationRequiredError,
 } from '../src/goodreads/errors.js';
 import {
+  addBookToWantToRead,
   buildImpitOptions,
   GOODREADS_URL,
   type HttpClient,
@@ -804,5 +806,377 @@ describe('signInWithCredentials', () => {
         }),
       }),
     ).rejects.toThrow(UnexpectedPageError);
+  });
+});
+
+describe('addBookToWantToRead', () => {
+  const TO_READ_SHELF_URL = `${GOODREADS_URL}/shelf/show/to-read`;
+  const ADD_TO_SHELF_URL = `${GOODREADS_URL}/shelf/add_to_shelf`;
+
+  const TO_READ_META_CSRF_HTML = `
+    <html>
+      <head>
+        <meta name="csrf-token" content="meta-csrf-123" />
+      </head>
+      <body>
+        <a href="/review/list/12345?ref=nav_mybooks">My Books</a>
+      </body>
+    </html>
+  `;
+
+  const TO_READ_FORM_CSRF_HTML = `
+    <html>
+      <head>
+        <meta name="csrf-token" content="   " />
+      </head>
+      <body>
+        <a href="/review/list/12345?ref=nav_mybooks">My Books</a>
+        <form action="/shelf/add_to_shelf" method="post">
+          <input type="hidden" name="authenticity_token" value="form-csrf-789" />
+        </form>
+      </body>
+    </html>
+  `;
+
+  it('loads the to-read shelf CSRF token, posts to add_to_shelf and saves cookies', async () => {
+    const cookieJar = await createSignedInCookieJar();
+    const { store, savedJars } = createMemoryCookieStore(cookieJar);
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+
+    await addBookToWantToRead('456', {
+      cookieStore: store,
+      createClient: () => ({
+        fetch: async (url, init) => {
+          requests.push({ url, init });
+          if (url === TO_READ_SHELF_URL) {
+            return createResponse({ url, body: TO_READ_META_CSRF_HTML });
+          }
+          if (url === ADD_TO_SHELF_URL) {
+            return createResponse({ status: 200, url, body: '{"status":"ok"}' });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        },
+      }),
+    });
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toEqual({ url: TO_READ_SHELF_URL, init: { method: 'GET' } });
+
+    const postRequest = requests[1];
+    expect(postRequest?.url).toBe(ADD_TO_SHELF_URL);
+    expect(postRequest?.init?.method).toBe('POST');
+    expect(postRequest?.init?.headers).toEqual({
+      accept: 'text/javascript, text/html, application/xml, text/xml, */*',
+      'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      origin: GOODREADS_URL,
+      referer: TO_READ_SHELF_URL,
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-dest': 'empty',
+      'x-csrf-token': 'meta-csrf-123',
+      'x-requested-with': 'XMLHttpRequest',
+    });
+
+    const sentParams = new URLSearchParams(String(postRequest?.init?.body));
+    expect(sentParams.get('utf8')).toBe('✓');
+    expect(sentParams.get('authenticity_token')).toBe('meta-csrf-123');
+    expect(sentParams.get('book_id')).toBe('456');
+    expect(sentParams.get('name')).toBe('to-read');
+
+    expect(store.save).toHaveBeenCalledOnce();
+    expect(savedJars[0]).toBe(cookieJar);
+  });
+
+  it('falls back to the authenticity_token input in the add_to_shelf form', async () => {
+    const cookieJar = await createSignedInCookieJar();
+    const { store } = createMemoryCookieStore(cookieJar);
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+
+    await addBookToWantToRead('789', {
+      cookieStore: store,
+      createClient: () => ({
+        fetch: async (url, init) => {
+          requests.push({ url, init });
+          if (url === TO_READ_SHELF_URL) {
+            return createResponse({ url, body: TO_READ_FORM_CSRF_HTML });
+          }
+          if (url === ADD_TO_SHELF_URL) {
+            return createResponse({ status: 200, url });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        },
+      }),
+    });
+
+    const postRequest = requests[1];
+    expect(postRequest?.init?.headers).toMatchObject({ 'x-csrf-token': 'form-csrf-789' });
+    const sentParams = new URLSearchParams(String(postRequest?.init?.body));
+    expect(sentParams.get('authenticity_token')).toBe('form-csrf-789');
+    expect(sentParams.get('book_id')).toBe('789');
+    expect(store.save).toHaveBeenCalledOnce();
+  });
+
+  it.each(['', 'abc', '456-book', ' 456 '])(
+    'throws GoodreadsError for invalid bookId %j without making HTTP requests',
+    async (invalidBookId) => {
+      const cookieJar = await createSignedInCookieJar();
+      const { store } = createMemoryCookieStore(cookieJar);
+      const createClient = vi.fn();
+
+      await expect(
+        addBookToWantToRead(invalidBookId, { cookieStore: store, createClient }),
+      ).rejects.toThrow(new GoodreadsError('Invalid Goodreads book_id.'));
+
+      expect(store.load).not.toHaveBeenCalled();
+      expect(createClient).not.toHaveBeenCalled();
+      expect(store.save).not.toHaveBeenCalled();
+    },
+  );
+
+  it('throws NotSignedInError when no cookie jar or no Goodreads cookies exist', async () => {
+    const createClient = vi.fn();
+    const { store: missingStore } = createMemoryCookieStore(null);
+    await expect(
+      addBookToWantToRead('456', { cookieStore: missingStore, createClient }),
+    ).rejects.toThrow(NotSignedInError);
+
+    const { store: emptyStore } = createMemoryCookieStore(new CookieJar());
+    await expect(
+      addBookToWantToRead('456', { cookieStore: emptyStore, createClient }),
+    ).rejects.toThrow(NotSignedInError);
+
+    expect(createClient).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'https://www.goodreads.com/user/sign_in',
+    'https://www.goodreads.com/ap/signin?openid.mode=checkid_setup',
+  ])('throws NotSignedInError when GET redirects to %s', async (redirectedUrl) => {
+    const cookieJar = await createSignedInCookieJar();
+    const { store } = createMemoryCookieStore(cookieJar);
+
+    await expect(
+      addBookToWantToRead('456', {
+        cookieStore: store,
+        createClient: () => ({
+          fetch: async () => createResponse({ url: redirectedUrl, body: '<html>Sign in</html>' }),
+        }),
+      }),
+    ).rejects.toThrow(NotSignedInError);
+    expect(store.save).not.toHaveBeenCalled();
+  });
+
+  it('throws NotSignedInError when GET returns HTTP 401 or lacks SIGNED_IN_SELECTOR', async () => {
+    const cookieJar = await createSignedInCookieJar();
+    const { store: unauthorizedStore } = createMemoryCookieStore(cookieJar);
+    await expect(
+      addBookToWantToRead('456', {
+        cookieStore: unauthorizedStore,
+        createClient: () => ({
+          fetch: async (url) => createResponse({ status: 401, url }),
+        }),
+      }),
+    ).rejects.toThrow(NotSignedInError);
+
+    const { store: signedOutStore } = createMemoryCookieStore(cookieJar);
+    const fetchMock = vi.fn<HttpClient['fetch']>(async (url) =>
+      createResponse({
+        url,
+        body: '<html><head><meta name="csrf-token" content="tok" /></head><body>Guest</body></html>',
+      }),
+    );
+    await expect(
+      addBookToWantToRead('456', {
+        cookieStore: signedOutStore,
+        createClient: () => ({ fetch: fetchMock }),
+      }),
+    ).rejects.toThrow(NotSignedInError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(signedOutStore.save).not.toHaveBeenCalled();
+  });
+
+  it('throws NotSignedInError when POST returns HTTP 401 or redirects to sign-in', async () => {
+    const cookieJar = await createSignedInCookieJar();
+
+    for (const postResponse of [
+      createResponse({ status: 401, url: ADD_TO_SHELF_URL }),
+      createResponse({ url: 'https://www.goodreads.com/user/sign_in' }),
+    ]) {
+      const { store } = createMemoryCookieStore(cookieJar);
+      await expect(
+        addBookToWantToRead('456', {
+          cookieStore: store,
+          createClient: () => ({
+            fetch: async (url) =>
+              url === TO_READ_SHELF_URL
+                ? createResponse({ url, body: TO_READ_META_CSRF_HTML })
+                : postResponse,
+          }),
+        }),
+      ).rejects.toThrow(NotSignedInError);
+      expect(store.save).not.toHaveBeenCalled();
+    }
+  });
+
+  it('throws UnexpectedPageError when the shelf page has no CSRF token', async () => {
+    const cookieJar = await createSignedInCookieJar();
+    const { store } = createMemoryCookieStore(cookieJar);
+    const fetchMock = vi.fn<HttpClient['fetch']>(async (url) =>
+      createResponse({ url, body: SIGNED_IN_HTML }),
+    );
+
+    await expect(
+      addBookToWantToRead('456', {
+        cookieStore: store,
+        createClient: () => ({ fetch: fetchMock }),
+      }),
+    ).rejects.toThrow(UnexpectedPageError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(store.save).not.toHaveBeenCalled();
+  });
+
+  it('throws GoodreadsError on HTTP 404 and HTTP 422 from POST', async () => {
+    const cookieJar = await createSignedInCookieJar();
+
+    const { store: notFoundStore } = createMemoryCookieStore(cookieJar);
+    await expect(
+      addBookToWantToRead('456', {
+        cookieStore: notFoundStore,
+        createClient: () => ({
+          fetch: async (url) =>
+            url === TO_READ_SHELF_URL
+              ? createResponse({ url, body: TO_READ_META_CSRF_HTML })
+              : createResponse({ status: 404, url }),
+        }),
+      }),
+    ).rejects.toThrow(new GoodreadsError('No Goodreads book found with book_id 456.'));
+    expect(notFoundStore.save).not.toHaveBeenCalled();
+
+    const { store: rejectedStore } = createMemoryCookieStore(cookieJar);
+    await expect(
+      addBookToWantToRead('456', {
+        cookieStore: rejectedStore,
+        createClient: () => ({
+          fetch: async (url) =>
+            url === TO_READ_SHELF_URL
+              ? createResponse({ url, body: TO_READ_META_CSRF_HTML })
+              : createResponse({ status: 422, url }),
+        }),
+      }),
+    ).rejects.toThrow(
+      new GoodreadsError('Goodreads rejected adding book_id 456 to the to-read shelf.'),
+    );
+    expect(rejectedStore.save).not.toHaveBeenCalled();
+  });
+
+  it.each([202, 403])(
+    'throws AccessBlockedError on HTTP %i from GET or POST without retrying POST',
+    async (status) => {
+      const cookieJar = await createSignedInCookieJar();
+
+      const { store: getStore } = createMemoryCookieStore(cookieJar);
+      await expect(
+        addBookToWantToRead('456', {
+          cookieStore: getStore,
+          createClient: () => ({
+            fetch: async (url) => createResponse({ status, url, body: WAF_CHALLENGE_HTML }),
+          }),
+        }),
+      ).rejects.toThrow(AccessBlockedError);
+      expect(getStore.save).not.toHaveBeenCalled();
+
+      const { store: postStore } = createMemoryCookieStore(cookieJar);
+      const fetchMock = vi.fn<HttpClient['fetch']>(async (url) =>
+        url === TO_READ_SHELF_URL
+          ? createResponse({ url, body: TO_READ_META_CSRF_HTML })
+          : createResponse({ status, url, body: WAF_CHALLENGE_HTML }),
+      );
+      await expect(
+        addBookToWantToRead('456', {
+          cookieStore: postStore,
+          createClient: () => ({ fetch: fetchMock }),
+        }),
+      ).rejects.toThrow(AccessBlockedError);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(postStore.save).not.toHaveBeenCalled();
+    },
+  );
+
+  it('throws UnreachableError on network error', async () => {
+    const cookieJar = await createSignedInCookieJar();
+    const { store } = createMemoryCookieStore(cookieJar);
+
+    await expect(
+      addBookToWantToRead('456', {
+        cookieStore: store,
+        createClient: () => ({
+          fetch: async () => {
+            throw new Error('ECONNRESET');
+          },
+        }),
+      }),
+    ).rejects.toThrow(UnreachableError);
+    expect(store.save).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [302, 'https://attacker.example.test/steal'],
+    [302, 'http://www.goodreads.com/shelf/add_to_shelf'],
+    [307, 'https://www.goodreads.com/shelf/add_to_shelf'],
+  ])(
+    'throws UnexpectedPageError on unsafe POST redirect (%i -> %s) without saving cookies',
+    async (status, location) => {
+      const cookieJar = await createSignedInCookieJar();
+      const { store } = createMemoryCookieStore(cookieJar);
+      const fetchMock = vi.fn<HttpClient['fetch']>(async (url) =>
+        url === TO_READ_SHELF_URL
+          ? createResponse({ url, body: TO_READ_META_CSRF_HTML })
+          : createResponse({ status, url, location }),
+      );
+
+      await expect(
+        addBookToWantToRead('456', {
+          cookieStore: store,
+          createClient: () => ({ fetch: fetchMock }),
+        }),
+      ).rejects.toThrow(UnexpectedPageError);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(store.save).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects HTTP 200 POST responses containing a sign-in page or AWS WAF challenge', async () => {
+    const cookieJar = await createSignedInCookieJar();
+    const { store } = createMemoryCookieStore(cookieJar);
+
+    await expect(
+      addBookToWantToRead('456', {
+        cookieStore: store,
+        createClient: () => ({
+          fetch: async (url) =>
+            url === TO_READ_SHELF_URL
+              ? createResponse({ url, body: TO_READ_META_CSRF_HTML })
+              : createResponse({ status: 200, url, body: SIGN_IN_LANDING_HTML }),
+        }),
+      }),
+    ).rejects.toThrow(NotSignedInError);
+
+    await expect(
+      addBookToWantToRead('456', {
+        cookieStore: store,
+        createClient: () => ({
+          fetch: async (url) =>
+            url === TO_READ_SHELF_URL
+              ? createResponse({ url, body: TO_READ_META_CSRF_HTML })
+              : createResponse({
+                  status: 200,
+                  url,
+                  body: '<html><script src="https://token.awswaf.com/challenge.js"></script></html>',
+                }),
+        }),
+      }),
+    ).rejects.toThrow(AccessBlockedError);
+
+    expect(store.save).not.toHaveBeenCalled();
   });
 });

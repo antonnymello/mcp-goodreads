@@ -5,6 +5,7 @@ import { type CookieStore, isGoodreadsDomain } from './cookie-store.js';
 import type { GoodreadsCredentials } from './env.js';
 import {
   AccessBlockedError,
+  GoodreadsError,
   InvalidCredentialsError,
   NotSignedInError,
   UnexpectedPageError,
@@ -46,6 +47,12 @@ const VERIFICATION_SELECTOR = [
 const AUTH_ERROR_SELECTOR =
   '#auth-error-message-box, #auth-warning-message-box, .a-alert-error:not(.aok-hidden)';
 const IGNORED_INPUT_TYPES = new Set(['submit', 'button', 'image', 'reset']);
+const BOOK_ID_PATTERN = /^\d+$/;
+const TO_READ_SHELF_URL = `${GOODREADS_URL}/shelf/show/to-read`;
+const ADD_TO_SHELF_URL = `${GOODREADS_URL}/shelf/add_to_shelf`;
+const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
+const ADD_TO_SHELF_TOKEN_SELECTOR =
+  'form[action*="/shelf/add_to_shelf"] input[name="authenticity_token"]';
 
 export type HttpResponseLike = {
   status: number;
@@ -495,4 +502,104 @@ export const signInWithCredentials = async (
     return true;
   }
   throw new InvalidCredentialsError();
+};
+
+const extractShelfCsrfToken = (document: HtmlNode): string | null => {
+  const metaToken = attribute(findFirst(document, CSRF_META_SELECTOR), 'content')?.trim() ?? '';
+  if (metaToken.length > 0) return metaToken;
+
+  const formToken =
+    attribute(findFirst(document, ADD_TO_SHELF_TOKEN_SELECTOR), 'value')?.trim() ?? '';
+  return formToken.length > 0 ? formToken : null;
+};
+
+export const addBookToWantToRead = async (
+  rawBookId: string,
+  options: {
+    cookieStore: CookieStore;
+    createClient?: HttpClientFactory;
+  },
+): Promise<void> => {
+  if (!BOOK_ID_PATTERN.test(rawBookId)) {
+    throw new GoodreadsError('Invalid Goodreads book_id.');
+  }
+  const bookId = rawBookId.replace(/^0+(?=\d)/, '');
+
+  const { cookieStore, createClient = createImpitClient } = options;
+  const cookieJar = await cookieStore.load();
+  if (cookieJar === null || (await cookieJar.getCookies(GOODREADS_URL)).length === 0) {
+    throw new NotSignedInError();
+  }
+
+  const client = createClient(cookieJar);
+
+  const shelfPageResponse = await fetchWithTrustedRedirects(client, TO_READ_SHELF_URL, {
+    method: 'GET',
+  });
+  if (
+    SIGN_IN_PATH_PATTERN.test(pathnameOf(shelfPageResponse.url)) ||
+    shelfPageResponse.status === 401
+  ) {
+    throw new NotSignedInError();
+  }
+  if (shelfPageResponse.status === 202 || !shelfPageResponse.ok) {
+    throw new AccessBlockedError(`HTTP ${shelfPageResponse.status}`);
+  }
+
+  const shelfPageHtml = await readBodyText(shelfPageResponse);
+  const shelfPageDocument = parseHtml(shelfPageHtml);
+  if (findFirst(shelfPageDocument, SIGNED_IN_SELECTOR) === null) {
+    throw new NotSignedInError();
+  }
+
+  const csrfToken = extractShelfCsrfToken(shelfPageDocument);
+  if (csrfToken === null) {
+    throw new UnexpectedPageError();
+  }
+
+  const formBody = new URLSearchParams({
+    utf8: '✓',
+    authenticity_token: csrfToken,
+    book_id: bookId,
+    name: 'to-read',
+  });
+
+  const postResponse = await fetchWithTrustedRedirects(client, ADD_TO_SHELF_URL, {
+    method: 'POST',
+    headers: {
+      accept: 'text/javascript, text/html, application/xml, text/xml, */*',
+      'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      origin: GOODREADS_URL,
+      referer: shelfPageResponse.url,
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-dest': 'empty',
+      'x-csrf-token': csrfToken,
+      'x-requested-with': 'XMLHttpRequest',
+    },
+    body: formBody.toString(),
+  });
+
+  if (SIGN_IN_PATH_PATTERN.test(pathnameOf(postResponse.url)) || postResponse.status === 401) {
+    throw new NotSignedInError();
+  }
+  if (postResponse.status === 404) {
+    throw new GoodreadsError(`No Goodreads book found with book_id ${bookId}.`);
+  }
+  if (postResponse.status === 422) {
+    throw new GoodreadsError(`Goodreads rejected adding book_id ${bookId} to the to-read shelf.`);
+  }
+  if (postResponse.status === 202 || !postResponse.ok) {
+    throw new AccessBlockedError(`HTTP ${postResponse.status}`);
+  }
+
+  const postBody = await readBodyText(postResponse);
+  if (hasWafChallenge(postBody)) {
+    throw new AccessBlockedError(`HTTP ${postResponse.status}`);
+  }
+  if (findFirst(parseHtml(postBody), SIGN_IN_PAGE_SELECTOR) !== null) {
+    throw new NotSignedInError();
+  }
+
+  await cookieStore.save(cookieJar);
 };
