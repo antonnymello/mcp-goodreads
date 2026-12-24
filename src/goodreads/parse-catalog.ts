@@ -1,13 +1,27 @@
-import type { CatalogBook, CatalogSearchResult } from '../domain/catalog.js';
+import type {
+  CatalogBook,
+  CatalogBookPage,
+  CatalogReview,
+  CatalogReviewSample,
+  CatalogSearchResult,
+} from '../domain/catalog.js';
 import { UnexpectedPageError } from './errors.js';
 import { GOODREADS_URL } from './goodreads-http.js';
 import { findAll, findFirst, type HtmlNode, inlineText, multilineText, parseHtml } from './html.js';
 
 type JsonRecord = Record<string, unknown>;
 
+export const MAXIMUM_REVIEW_LENGTH = 1_500;
+
 const NUMERIC_ID_PATTERN = /^\d+$/;
 const ISBN13_PATTERN = /^\d{13}$/;
 const THOUSANDS_NUMBER_PATTERN = /^\d{1,3}(?:,\d{3})+$/;
+const INLINE_SPOILER_SELECTOR = 'label.spoiler, input.spoiler__control, spoiler, .spoilerContainer';
+const INVISIBLE_CHARACTERS_PATTERN =
+  /(?:[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e007f}]|[\u{e0100}-\u{e01ef}])/gu;
+const VISIBLE_URL_PATTERN = /(?:https?:\/\/|\bwww\.)\S+/gi;
+const REVIEW_TRUNCATION_BACKTRACK_RATIO = 0.8;
+const GRAPHEME_SEGMENTER = new Intl.Segmenter('en', { granularity: 'grapheme' });
 
 const isRecord = (value: unknown): value is JsonRecord =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -66,6 +80,13 @@ const parseEpochYear = (value: unknown): number | null => {
   if (timestamp === null) return null;
   const year = new Date(timestamp).getUTCFullYear();
   return Number.isFinite(year) ? year : null;
+};
+
+const parseEpochIsoString = (value: unknown): string | null => {
+  const timestamp = parseFiniteNumber(value);
+  if (timestamp === null) return null;
+  const date = new Date(timestamp);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 };
 
 const parseIsbn13 = (value: unknown): string | null => {
@@ -382,7 +403,160 @@ const extractAwards = (workDetails: JsonRecord | null, jsonLd: JsonRecord | null
   return [];
 };
 
-export const parseCatalogBookPage = (html: string, bookId: string): CatalogBook => {
+const sanitizeReviewText = (document: HtmlNode): string | null => {
+  const cleaned = multilineText(document)
+    .replace(INVISIBLE_CHARACTERS_PATTERN, '')
+    .replace(VISIBLE_URL_PATTERN, '[link removed]')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return cleaned === '' ? null : cleaned;
+};
+
+const truncateReviewText = (text: string): { text: string; isTruncated: boolean } => {
+  const graphemes = Array.from(GRAPHEME_SEGMENTER.segment(text), ({ segment }) => segment);
+  if (graphemes.length <= MAXIMUM_REVIEW_LENGTH) {
+    return { text, isTruncated: false };
+  }
+
+  const sliced = graphemes.slice(0, MAXIMUM_REVIEW_LENGTH);
+  const minimumBreakIndex = Math.floor(MAXIMUM_REVIEW_LENGTH * REVIEW_TRUNCATION_BACKTRACK_RATIO);
+  let breakIndex = -1;
+
+  for (let index = sliced.length - 1; index > minimumBreakIndex; index -= 1) {
+    const grapheme = sliced[index];
+    if (grapheme !== undefined && /^\s+$/.test(grapheme)) {
+      breakIndex = index;
+      break;
+    }
+  }
+
+  const finalGraphemes = breakIndex > minimumBreakIndex ? sliced.slice(0, breakIndex) : sliced;
+  return {
+    text: `${finalGraphemes.join('').trimEnd()}…`,
+    isTruncated: true,
+  };
+};
+
+const matchesWorkIdentifier = (key: string, identifier: string): boolean => {
+  const escaped = identifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![A-Za-z0-9_/-])${escaped}(?![A-Za-z0-9_/-])`).test(key);
+};
+
+const collectWorkIdentifiers = (book: JsonRecord | null, work: JsonRecord | null): string[] => {
+  const identifiers: string[] = [];
+
+  if (isRecord(book?.work) && typeof book.work.__ref === 'string') {
+    const workRef = book.work.__ref.trim();
+    if (workRef !== '') {
+      identifiers.push(workRef);
+      const stripped = workRef.replace(/^Work:/, '');
+      if (stripped !== '' && stripped !== workRef) identifiers.push(stripped);
+    }
+  }
+
+  const workId = readNonEmptyString(work?.id);
+  if (workId !== null) identifiers.push(workId);
+
+  const legacyWorkId = parseNumericId(work?.legacyId);
+  if (legacyWorkId !== null) identifiers.push(legacyWorkId);
+
+  return dedupeStrings(identifiers);
+};
+
+const findReviewsConnection = (
+  apolloState: JsonRecord | null,
+  book: JsonRecord | null,
+  work: JsonRecord | null,
+): JsonRecord | null => {
+  if (apolloState === null || !isRecord(apolloState.ROOT_QUERY)) return null;
+
+  const candidates = Object.entries(apolloState.ROOT_QUERY).flatMap(([key, value]) => {
+    if (!key.startsWith('getReviews')) return [];
+    const resolved = resolveApolloRef(apolloState, value);
+    if (resolved === null || !Array.isArray(resolved.edges)) return [];
+    return [{ key, connection: resolved }];
+  });
+
+  if (candidates.length === 0) return null;
+
+  const workIdentifiers = collectWorkIdentifiers(book, work);
+  if (workIdentifiers.length > 0) {
+    const matchingWork = candidates.find(({ key }) =>
+      workIdentifiers.some((identifier) => matchesWorkIdentifier(key, identifier)),
+    );
+    if (matchingWork !== undefined) return matchingWork.connection;
+  }
+
+  const exactMatch = candidates.find(({ key }) => key === 'getReviews');
+  if (exactMatch !== undefined) return exactMatch.connection;
+
+  if (candidates.length === 1) {
+    const singleCandidate = candidates[0];
+    if (
+      singleCandidate !== undefined &&
+      (workIdentifiers.length === 0 || !singleCandidate.key.includes('kca://work/'))
+    ) {
+      return singleCandidate.connection;
+    }
+  }
+
+  return null;
+};
+
+const parseCatalogReviewEdge = (apolloState: JsonRecord, edge: unknown): CatalogReview | null => {
+  if (!isRecord(edge)) return null;
+
+  const review = resolveApolloRef(apolloState, edge.node);
+  if (review === null) return null;
+
+  const rawHtml = readNonEmptyString(review.text);
+  if (rawHtml === null) return null;
+
+  const reviewDocument = parseHtml(rawHtml);
+  const cleanedText = sanitizeReviewText(reviewDocument);
+  if (cleanedText === null) return null;
+
+  const hasInlineSpoiler = findFirst(reviewDocument, INLINE_SPOILER_SELECTOR) !== null;
+  const hasSpoilers = review.spoilerStatus === true || hasInlineSpoiler;
+  const { text, isTruncated } = truncateReviewText(cleanedText);
+  const creator = resolveApolloRef(apolloState, review.creator);
+
+  return {
+    rating: parseRating(review.preciseRating) ?? parseRating(review.rating),
+    text,
+    isTruncated,
+    hasSpoilers,
+    likeCount: parseNonNegativeInteger(review.likeCount) ?? 0,
+    commentCount: parseNonNegativeInteger(review.commentCount) ?? 0,
+    createdAt: parseEpochIsoString(review.createdAt),
+    isGoodreadsAuthor: creator?.isAuthor === true,
+  };
+};
+
+const extractReviewSample = (
+  apolloState: JsonRecord | null,
+  book: JsonRecord | null,
+  work: JsonRecord | null,
+): CatalogReviewSample | null => {
+  if (apolloState === null) return null;
+
+  const connection = findReviewsConnection(apolloState, book, work);
+  if (connection === null || !Array.isArray(connection.edges)) return null;
+
+  const reviews = connection.edges.flatMap((edge) => {
+    const parsed = parseCatalogReviewEdge(apolloState, edge);
+    return parsed === null ? [] : [parsed];
+  });
+
+  return {
+    totalReviewsCount: parseNonNegativeInteger(connection.totalCount),
+    reviews,
+  };
+};
+
+export const parseCatalogBookPageWithReviews = (html: string, bookId: string): CatalogBookPage => {
   const document = parseHtml(html);
   const jsonLd = extractBookJsonLd(document);
   const apolloState = extractApolloState(document);
@@ -411,29 +585,35 @@ export const parseCatalogBookPage = (html: string, bookId: string): CatalogBook 
     parseIsbn13(bookDetails?.isbn13) ?? parseIsbn13(jsonLd?.isbn) ?? parseIsbn13(bookDetails?.isbn);
 
   return {
-    bookId,
-    title,
-    authors,
-    description: extractDescription(book, jsonLd),
-    averageRating:
-      parseRating(workStats?.averageRating) ?? parseRating(aggregateRating?.ratingValue),
-    ratingsCount:
-      parseNonNegativeInteger(workStats?.ratingsCount) ??
-      parseNonNegativeInteger(aggregateRating?.ratingCount),
-    reviewsCount:
-      parseNonNegativeInteger(workStats?.textReviewsCount) ??
-      parseNonNegativeInteger(aggregateRating?.reviewCount),
-    pages:
-      parsePositiveInteger(bookDetails?.numPages) ?? parsePositiveInteger(jsonLd?.numberOfPages),
-    publishedYear: parseEpochYear(bookDetails?.publicationTime),
-    firstPublishedYear: parseEpochYear(workDetails?.publicationTime),
-    publisher: decodeHtmlString(bookDetails?.publisher),
-    language: decodeHtmlString(languageRecord?.name) ?? decodeHtmlString(jsonLd?.inLanguage),
-    format: decodeHtmlString(bookDetails?.format) ?? decodeHtmlString(jsonLd?.bookFormat),
-    isbn13,
-    genres: extractGenres(apolloState, book),
-    series: extractSeries(apolloState, book),
-    awards: extractAwards(workDetails, jsonLd),
-    url: catalogBookUrl(bookId),
+    book: {
+      bookId,
+      title,
+      authors,
+      description: extractDescription(book, jsonLd),
+      averageRating:
+        parseRating(workStats?.averageRating) ?? parseRating(aggregateRating?.ratingValue),
+      ratingsCount:
+        parseNonNegativeInteger(workStats?.ratingsCount) ??
+        parseNonNegativeInteger(aggregateRating?.ratingCount),
+      reviewsCount:
+        parseNonNegativeInteger(workStats?.textReviewsCount) ??
+        parseNonNegativeInteger(aggregateRating?.reviewCount),
+      pages:
+        parsePositiveInteger(bookDetails?.numPages) ?? parsePositiveInteger(jsonLd?.numberOfPages),
+      publishedYear: parseEpochYear(bookDetails?.publicationTime),
+      firstPublishedYear: parseEpochYear(workDetails?.publicationTime),
+      publisher: decodeHtmlString(bookDetails?.publisher),
+      language: decodeHtmlString(languageRecord?.name) ?? decodeHtmlString(jsonLd?.inLanguage),
+      format: decodeHtmlString(bookDetails?.format) ?? decodeHtmlString(jsonLd?.bookFormat),
+      isbn13,
+      genres: extractGenres(apolloState, book),
+      series: extractSeries(apolloState, book),
+      awards: extractAwards(workDetails, jsonLd),
+      url: catalogBookUrl(bookId),
+    },
+    reviewSample: extractReviewSample(apolloState, book, work),
   };
 };
+
+export const parseCatalogBookPage = (html: string, bookId: string): CatalogBook =>
+  parseCatalogBookPageWithReviews(html, bookId).book;

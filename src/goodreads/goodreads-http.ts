@@ -8,6 +8,7 @@ import {
   GoodreadsError,
   InvalidCredentialsError,
   NotSignedInError,
+  TemporarilyUnavailableError,
   UnexpectedPageError,
   UnreachableError,
   VerificationRequiredError,
@@ -20,6 +21,7 @@ import {
   type HtmlNode,
   parseHtml,
 } from './html.js';
+import { type RetryPolicy, retryAfterSecondsFromResponse, withRetry } from './http-resilience.js';
 import type { LibraryPageReader } from './library-loader.js';
 
 export const BOOKS_PER_PAGE = 100;
@@ -53,6 +55,11 @@ const ADD_TO_SHELF_URL = `${GOODREADS_URL}/shelf/add_to_shelf`;
 const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 const ADD_TO_SHELF_TOKEN_SELECTOR =
   'form[action*="/shelf/add_to_shelf"] input[name="authenticity_token"]';
+const LIBRARY_RETRY_POLICY: RetryPolicy = {
+  maxRetries: 2,
+  baseDelayMs: 2_000,
+  maxRetryAfterMs: 30_000,
+};
 
 export type HttpResponseLike = {
   status: number;
@@ -174,9 +181,13 @@ export const fetchWithTrustedRedirects = async (
     const referer = getHeaderValue(currentInit?.headers, 'referer');
     const nextUrlString = nextUrl.toString();
     const nextHeaders = navigationHeaders(nextUrlString, referer);
+    const nextSignal = currentInit?.signal;
     currentUrl = nextUrlString;
-    currentInit =
-      nextHeaders === undefined ? { method: 'GET' } : { method: 'GET', headers: nextHeaders };
+    currentInit = {
+      method: 'GET',
+      ...(nextHeaders === undefined ? {} : { headers: nextHeaders }),
+      ...(nextSignal === undefined ? {} : { signal: nextSignal }),
+    };
   }
 
   throw new AccessBlockedError('too many redirects');
@@ -369,14 +380,19 @@ const resolveSignInFormPage = async (
 export const openHttpLibraryReader = async (options: {
   cookieStore: CookieStore;
   createClient?: HttpClientFactory;
+  retryPolicy?: Partial<RetryPolicy>;
 }): Promise<LibraryPageReader> => {
-  const { cookieStore, createClient = createImpitClient } = options;
+  const { cookieStore, createClient = createImpitClient, retryPolicy } = options;
   const cookieJar = await cookieStore.load();
   if (cookieJar === null || (await cookieJar.getCookies(GOODREADS_URL)).length === 0) {
     throw new NotSignedInError();
   }
 
-  const client = createClient(cookieJar);
+  const now = retryPolicy?.now ?? Date.now;
+  const client = withRetry(createClient(cookieJar), {
+    ...LIBRARY_RETRY_POLICY,
+    ...retryPolicy,
+  });
   const state: { hasSuccessfulRead: boolean; lastPageUrl?: string } = {
     hasSuccessfulRead: false,
   };
@@ -395,6 +411,12 @@ export const openHttpLibraryReader = async (options: {
 
       if (SIGN_IN_PATH_PATTERN.test(pathname) || response.status === 401) {
         throw new NotSignedInError();
+      }
+      if (response.status === 429 || response.status === 503) {
+        throw new TemporarilyUnavailableError(
+          response.status,
+          retryAfterSecondsFromResponse(response, now()),
+        );
       }
       if (response.status === 202 || !response.ok) {
         throw new AccessBlockedError(`HTTP ${response.status}`);

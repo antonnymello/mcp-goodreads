@@ -1,6 +1,12 @@
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { CatalogBook, CatalogSearchResult, GoodreadsCatalog } from '../src/domain/catalog.js';
+import type {
+  CatalogBook,
+  CatalogReviewsResult,
+  CatalogSearchResult,
+  GoodreadsCatalog,
+} from '../src/domain/catalog.js';
+import { COMMUNITY_REVIEWS_NOTICE } from '../src/domain/catalog-reviews.js';
 import { NotSignedInError } from '../src/goodreads/errors.js';
 import type { GoodreadsAccount } from '../src/goodreads/goodreads-account.js';
 import { createServer } from '../src/mcp/create-server.js';
@@ -60,6 +66,31 @@ const catalogBook: CatalogBook = {
   url: 'https://www.goodreads.com/book/show/456',
 };
 
+const catalogReviewsResult: CatalogReviewsResult = {
+  bookId: '456',
+  title: 'The Paper Lighthouse',
+  url: 'https://www.goodreads.com/book/show/456',
+  totalReviewsCount: 180,
+  sampledReviewsCount: 25,
+  hiddenSpoilerReviewsCount: 3,
+  matchingReviewsCount: 12,
+  offset: 0,
+  nextOffset: 10,
+  notice: COMMUNITY_REVIEWS_NOTICE,
+  reviews: [
+    {
+      rating: 4.5,
+      text: 'Atmospheric and heartfelt.',
+      isTruncated: false,
+      hasSpoilers: false,
+      likeCount: 19,
+      commentCount: 2,
+      createdAt: '2026-01-12T00:00:00.000Z',
+      isGoodreadsAuthor: false,
+    },
+  ],
+};
+
 const openClients: Client[] = [];
 
 afterEach(async () => {
@@ -87,6 +118,9 @@ const connect = async (
     ),
     getBook: vi.fn<GoodreadsCatalog['getBook']>(
       catalogOverrides.getBook ?? (async () => catalogBook),
+    ),
+    getBookReviews: vi.fn<GoodreadsCatalog['getBookReviews']>(
+      catalogOverrides.getBookReviews ?? (async () => catalogReviewsResult),
     ),
   };
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -120,6 +154,7 @@ describe('MCP server', () => {
       goodreads_reading_stats: true,
       goodreads_search_catalog: true,
       goodreads_get_catalog_book: true,
+      goodreads_get_catalog_reviews: true,
       goodreads_add_to_want_to_read: false,
     });
 
@@ -313,6 +348,56 @@ describe('MCP server', () => {
     expect(result.structuredContent).toEqual(catalogBook);
   });
 
+  it('returns public community reviews with defaults and forwards explicit query options', async () => {
+    const { account, catalog, call } = await connect();
+
+    const defaultResult = await call('goodreads_get_catalog_reviews', { book_id: '456' });
+    expect(catalog.getBookReviews).toHaveBeenCalledWith('456', {
+      includeSpoilers: false,
+      minimumRating: undefined,
+      maximumRating: undefined,
+      sort: 'default',
+      limit: 10,
+      offset: 0,
+    });
+    expect(defaultResult.structuredContent).toEqual(catalogReviewsResult);
+
+    await call('goodreads_get_catalog_reviews', {
+      book_id: '456',
+      include_spoilers: true,
+      minimum_rating: 3.5,
+      maximum_rating: 5,
+      sort: 'likes',
+      limit: 20,
+      offset: 5,
+    });
+    expect(catalog.getBookReviews).toHaveBeenLastCalledWith('456', {
+      includeSpoilers: true,
+      minimumRating: 3.5,
+      maximumRating: 5,
+      sort: 'likes',
+      limit: 20,
+      offset: 5,
+    });
+    expect(account.getLibrary).not.toHaveBeenCalled();
+  });
+
+  it('returns an error when minimum_rating is greater than maximum_rating', async () => {
+    const { catalog, call } = await connect();
+
+    const result = await call('goodreads_get_catalog_reviews', {
+      book_id: '456',
+      minimum_rating: 4.5,
+      maximum_rating: 3,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toEqual([
+      { type: 'text', text: 'minimum_rating cannot be greater than maximum_rating.' },
+    ]);
+    expect(catalog.getBookReviews).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['goodreads_search_catalog', { query: '   ' }],
     ['goodreads_search_catalog', { query: 'Dune', limit: 21 }],
@@ -323,6 +408,15 @@ describe('MCP server', () => {
     ['goodreads_get_catalog_book', { book_id: '' }],
     ['goodreads_get_catalog_book', { book_id: '456', extra: true }],
     ['goodreads_get_catalog_book', {}],
+    ['goodreads_get_catalog_reviews', { book_id: 'abc' }],
+    ['goodreads_get_catalog_reviews', { book_id: '456', minimum_rating: 4.3 }],
+    ['goodreads_get_catalog_reviews', { book_id: '456', maximum_rating: 5.5 }],
+    ['goodreads_get_catalog_reviews', { book_id: '456', sort: 'rating' }],
+    ['goodreads_get_catalog_reviews', { book_id: '456', limit: 31 }],
+    ['goodreads_get_catalog_reviews', { book_id: '456', limit: 0 }],
+    ['goodreads_get_catalog_reviews', { book_id: '456', offset: -1 }],
+    ['goodreads_get_catalog_reviews', { book_id: '456', extra: true }],
+    ['goodreads_get_catalog_reviews', {}],
   ])('rejects invalid catalog arguments of %s: %o', async (name, parameters) => {
     const { account, catalog, call } = await connect();
 
@@ -331,6 +425,7 @@ describe('MCP server', () => {
     expect(result.isError).toBe(true);
     expect(catalog.searchBooks).not.toHaveBeenCalled();
     expect(catalog.getBook).not.toHaveBeenCalled();
+    expect(catalog.getBookReviews).not.toHaveBeenCalled();
     expect(account.getLibrary).not.toHaveBeenCalled();
   });
 

@@ -2,7 +2,7 @@
 
 Talk with Claude, or another AI app, about the books you have read, are reading and want to read, using your own Goodreads library.
 
-Unofficial. Not affiliated with Goodreads or Amazon. Version 0.2 reads your library, searches the public catalog and can add books to your `to-read` shelf, with your confirmation in your AI app. Using it may go against Goodreads' terms of use, so read [Before you use it](#before-you-use-it).
+Unofficial. Not affiliated with Goodreads or Amazon. Version 0.3 reads your library, searches the public catalog, shows book details and community reviews, and can add books to your `to-read` shelf, with your confirmation in your AI app. Using it may go against Goodreads' terms of use, so read [Before you use it](#before-you-use-it).
 
 ## What you can ask
 
@@ -13,6 +13,7 @@ Unofficial. Not affiliated with Goodreads or Amazon. Version 0.2 reads your libr
 - "What did I write in my review of Dune?"
 - "Based on my five-star books, what should I read next?"
 - "Look up Project Hail Mary on Goodreads. How long is it and what is it about?"
+- "What do readers commonly criticize in Project Hail Mary? Hide spoilers."
 - "Add Project Hail Mary to my to-read shelf."
 
 ## Install
@@ -116,12 +117,13 @@ After sign-in, every library read happens over HTTP using `impit` (with Chrome b
 | `goodreads_reading_stats`       | Books and pages read, ratings, books per year and top authors, based on your `read` shelf.                                                                                                                                                                                                                                                                  |
 | `goodreads_search_catalog`      | Searches the public Goodreads catalog by title, author or ISBN, including books outside your library. Works without signing in and sends no session cookies.                                                                                                                                                                                                |
 | `goodreads_get_catalog_book`    | Shows the full public details of a book by `book_id`: synopsis, genres, series, ratings, pages, language, ISBN and awards. Works without signing in and sends no session cookies.                                                                                                                                                                           |
+| `goodreads_get_catalog_reviews` | Returns a sample (up to ~30) of public community reviews of a work by `book_id`. Anonymous, no sign-in; shares the cache with `goodreads_get_catalog_book`. Spoilers are hidden by default; filters and sorting apply only to this sample.                                                                                                                  |
 | `goodreads_add_to_want_to_read` | Adds a book by `book_id` to your `to-read` shelf. Refuses to move a book that is already in your library, including books on `read` or `currently-reading`.                                                                                                                                                                                                 |
 
 ## Privacy and security
 
 - **Password.** When you sign in through the browser window, you type your password only on Goodreads' page (or the sign-in provider you pick) and this server never sees it. When you configure credentials via the MCP server `env` block or a local `.env` file (ignored by Git), your password stays on your computer (in your AI app's local config or `.env`) and is sent only over HTTPS to Goodreads' sign-in form. It is never returned to the AI chat or written to logs.
-- **Session.** Session cookies are stored at `~/.mcp-goodreads/cookies.json` (mode `0600` inside a `0700` directory) and restricted to `goodreads.com` domains. Browser-window sign-in also keeps a separate browser profile at `~/.mcp-goodreads/browser-profile`, apart from your everyday browser. Anyone with access to your computer account could use these files, so treat them like a logged-in session. Running `goodreads_logout` deletes both. Public catalog lookups (`goodreads_search_catalog` and `goodreads_get_catalog_book`) are anonymous and do not send your session cookies.
+- **Session.** Session cookies are stored at `~/.mcp-goodreads/cookies.json` (mode `0600` inside a `0700` directory) and restricted to `goodreads.com` domains. Browser-window sign-in also keeps a separate browser profile at `~/.mcp-goodreads/browser-profile`, apart from your everyday browser. Anyone with access to your computer account could use these files, so treat them like a logged-in session. Running `goodreads_logout` deletes both. Public catalog lookups (`goodreads_search_catalog`, `goodreads_get_catalog_book` and `goodreads_get_catalog_reviews`) are anonymous and do not send your session cookies.
 - **Limited writes.** The only tool that writes to your Goodreads account is `goodreads_add_to_want_to_read`. It only adds books to your `to-read` shelf and never changes a book that is already on `read`, `currently-reading` or another shelf. It is marked as a write action, so your AI app can ask you to confirm it. All other library and catalog tools send only HTTP `GET` requests to Goodreads, except for Goodreads' own browser check when requested (using generic values, never data from your computer).
 - **Where your data goes.** From Goodreads to your computer, then to the AI app you chose, which handles it under its own privacy policy. There is no server of ours and no telemetry.
 - **Private notes.** They are returned only when the AI explicitly asks for them for a book, and it is instructed to do that only when you request them.
@@ -138,6 +140,8 @@ To check this yourself, start with [`goodreads-http.ts`](src/goodreads/goodreads
 
 - Adding books to your `to-read` shelf is available. Writing reviews and other changes to your account are **planned**, always with your confirmation. They are not available yet.
 - It reads your own library (up to 10,000 books) and public catalog search and book pages.
+- `goodreads_get_catalog_reviews` reads only the sample of about 30 reviews embedded in the public work page, not every review of the book. Long reviews are truncated at 1,500 characters.
+- Library and public catalog `GET` reads briefly retry on HTTP `429` or `503`, honoring a short `Retry-After`, and catalog requests are limited in concurrency. This does not get around pages that Goodreads blocks.
 - It has been tested only on Linux with Brave so far. macOS, Windows and other browsers should work, but reports are welcome.
 - It works on headless servers when you sign in with `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` via environment variables or `.env` (HTTP mode). If Goodreads requires CAPTCHA/2FA or blocks HTTP requests, you will need the browser-window fallback (which requires a graphical desktop).
 
@@ -153,6 +157,7 @@ To check this yourself, start with [`goodreads-http.ts`](src/goodreads/goodreads
 | "Goodreads required additional verification (CAPTCHA or 2FA)" | Call `goodreads_login` with `method: "browser"` to complete verification in the browser window.                                                                                                                                             |
 | "GOODREADS_EMAIL and GOODREADS_PASSWORD are not configured"   | Set both variables in your MCP server `env` config or in a `.env` file, or call `goodreads_login` with `method: "browser"`.                                                                                                                 |
 | "Goodreads did not serve the page"                            | Wait a few minutes and try again. If it continues, call `goodreads_login` with `method: "browser"` to fall back to the browser window and refresh the session.                                                                              |
+| "Goodreads is temporarily unavailable"                        | Wait a moment (or for the time shown in the message), then try again. You do not need to sign in again.                                                                                                                                     |
 | "Could not open the browser window"                           | Close any other window opened by mcp-goodreads, including one from a second AI app. Check that you have a graphical desktop. On Linux without systemd, also add your `DISPLAY` and `XAUTHORITY` values to the server's `env` configuration. |
 | "A Goodreads sign-in window is still open"                    | Finish signing in, or close that window.                                                                                                                                                                                                    |
 | "did not have the expected book data"                         | Check your library on goodreads.com. If it has books, Goodreads may have changed its pages.                                                                                                                                                 |

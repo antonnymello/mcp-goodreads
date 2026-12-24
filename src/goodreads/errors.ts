@@ -71,3 +71,18 @@ export class UnreachableError extends GoodreadsError {
     super('Could not reach Goodreads. Check the internet connection and try again.');
   }
 }
+
+export class TemporarilyUnavailableError extends GoodreadsError {
+  readonly status: number;
+  readonly retryAfterSeconds: number | null;
+
+  constructor(status: number, retryAfterSeconds: number | null = null) {
+    const waitAdvice =
+      retryAfterSeconds !== null && retryAfterSeconds > 0
+        ? ` Retry after about ${retryAfterSeconds} seconds.`
+        : ' Wait a moment and try again.';
+    super(`Goodreads is temporarily unavailable (HTTP ${status}).${waitAdvice}`);
+    this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}

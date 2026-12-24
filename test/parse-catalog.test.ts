@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { UnexpectedPageError } from '../src/goodreads/errors.js';
-import { parseCatalogBookPage, parseCatalogSearchResults } from '../src/goodreads/parse-catalog.js';
+import {
+  MAXIMUM_REVIEW_LENGTH,
+  parseCatalogBookPage,
+  parseCatalogBookPageWithReviews,
+  parseCatalogSearchResults,
+} from '../src/goodreads/parse-catalog.js';
 
 describe('parseCatalogSearchResults', () => {
   it('parses complete search results and strips HTML from description snippets', () => {
@@ -392,5 +397,228 @@ describe('parseCatalogBookPage', () => {
   it('throws UnexpectedPageError when neither __NEXT_DATA__ nor JSON-LD provides a title', () => {
     const html = '<html><body><h1>Empty Page</h1></body></html>';
     expect(() => parseCatalogBookPage(html, '777999')).toThrow(UnexpectedPageError);
+  });
+});
+
+describe('parseCatalogBookPageWithReviews', () => {
+  const buildPageWithApollo = (apolloState: Record<string, unknown>): string => {
+    const nextData = { props: { pageProps: { apolloState } } };
+    return `<html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(nextData)}</script></body></html>`;
+  };
+
+  it('extracts community reviews with rating fallback, spoiler detection, sanitization, truncation and no author PII', () => {
+    const createdAtMs = Date.UTC(2026, 2, 10, 14, 30, 0);
+    const emojiFiller = `${'a'.repeat(MAXIMUM_REVIEW_LENGTH - 1)}🎉trailing text`;
+
+    const html = buildPageWithApollo({
+      ROOT_QUERY: {
+        'getBookByLegacyId({"legacyId":"888001"})': { __ref: 'Book:kca-888001' },
+        'getReviews({"filters":{"resourceId":"kca://work/other"}})': {
+          totalCount: 99,
+          edges: [{ node: { __ref: 'Review:wrong-work' } }],
+        },
+        'getReviews({"filters":{"resourceId":"kca://work/888"}})': {
+          totalCount: 250,
+          edges: [
+            { node: { __ref: 'Review:1' } },
+            { node: { __ref: 'Review:2' } },
+            { node: { __ref: 'Review:3' } },
+            { node: { __ref: 'Review:4' } },
+            { node: { __ref: 'Review:5' } },
+            { node: { __ref: 'Review:malformed-empty' } },
+            null,
+          ],
+        },
+      },
+      'Book:kca-888001': {
+        legacyId: '888001',
+        title: 'Harbor of Echoes',
+        work: { __ref: 'Work:kca://work/888' },
+      },
+      'Work:kca://work/888': {
+        id: 'kca://work/888',
+      },
+      'User:author-1': {
+        name: 'Real Person Name Should Never Leak',
+        webUrl: 'https://www.goodreads.com/user/show/12345',
+        isAuthor: true,
+      },
+      'User:reader-2': {
+        name: 'Another Person Name',
+        webUrl: 'https://www.goodreads.com/user/show/67890',
+        isAuthor: false,
+      },
+      'Review:wrong-work': {
+        rating: 1,
+        text: 'Belongs to another work',
+      },
+      'Review:1': {
+        preciseRating: 4.5,
+        rating: 4,
+        text: 'Great\u200b story!\u202e\u{e0001}<br/><br/><br/>See https://evil.example.test/steal and www.example.org/promo',
+        spoilerStatus: false,
+        likeCount: 42,
+        commentCount: 7,
+        createdAt: createdAtMs,
+        creator: { __ref: 'User:author-1' },
+      },
+      'Review:2': {
+        rating: 0,
+        text: 'Plot twist: <input class="spoiler__control" type="checkbox"/><label class="spoiler">hidden reveal</label>',
+        spoilerStatus: false,
+        likeCount: 3,
+        commentCount: 0,
+        createdAt: null,
+        creator: { __ref: 'User:reader-2' },
+      },
+      'Review:3': {
+        rating: 5,
+        text: 'Marked via flag.',
+        spoilerStatus: true,
+        likeCount: 11,
+        commentCount: 1,
+      },
+      'Review:4': {
+        rating: 3,
+        text: emojiFiller,
+        spoilerStatus: false,
+      },
+      'Review:5': {
+        rating: 4,
+        text: '<span class="spoilerContainer">Secret ending</span>',
+        spoilerStatus: false,
+      },
+      'Review:malformed-empty': {
+        rating: 5,
+        text: '   \u200b   ',
+      },
+    });
+
+    const page = parseCatalogBookPageWithReviews(html, '888001');
+
+    expect(page.book.title).toBe('Harbor of Echoes');
+    expect(page.reviewSample).not.toBeNull();
+    expect(page.reviewSample?.totalReviewsCount).toBe(250);
+    expect(page.reviewSample?.reviews).toHaveLength(5);
+
+    const [first, second, third, fourth, fifth] = page.reviewSample?.reviews ?? [];
+    expect(first).toEqual({
+      rating: 4.5,
+      text: 'Great story!\n\nSee [link removed] and [link removed]',
+      isTruncated: false,
+      hasSpoilers: false,
+      likeCount: 42,
+      commentCount: 7,
+      createdAt: new Date(createdAtMs).toISOString(),
+      isGoodreadsAuthor: true,
+    });
+    expect(JSON.stringify(page.reviewSample)).not.toContain('Real Person Name');
+    expect(JSON.stringify(page.reviewSample)).not.toContain('goodreads.com/user/show');
+
+    expect(second).toMatchObject({
+      rating: null,
+      hasSpoilers: true,
+      likeCount: 3,
+      commentCount: 0,
+      createdAt: null,
+      isGoodreadsAuthor: false,
+    });
+    expect(third?.hasSpoilers).toBe(true);
+    expect(fifth?.hasSpoilers).toBe(true);
+
+    // Emoji at the 1500th code point must not be split into a broken surrogate pair.
+    expect(fourth?.isTruncated).toBe(true);
+    expect(fourth?.text.endsWith('🎉…')).toBe(true);
+    expect(Array.from(fourth?.text ?? '').length).toBe(MAXIMUM_REVIEW_LENGTH + 1);
+  });
+
+  it('truncates long reviews on a word boundary after 80% of the maximum length', () => {
+    const words = `${'word '.repeat(280)}${'longtail '.repeat(40)}`;
+    const html = buildPageWithApollo({
+      ROOT_QUERY: {
+        getReviews: {
+          totalCount: 1,
+          edges: [{ node: { __ref: 'Review:long' } }],
+        },
+      },
+      'Book:long': { legacyId: '888002', title: 'Long Review Book' },
+      'Review:long': { rating: 4, text: words },
+    });
+
+    const page = parseCatalogBookPageWithReviews(html, '888002');
+    const review = page.reviewSample?.reviews[0];
+
+    expect(review?.isTruncated).toBe(true);
+    expect(review?.text.endsWith('longtail…')).toBe(true);
+    expect(Array.from(review?.text ?? '').length).toBeLessThanOrEqual(MAXIMUM_REVIEW_LENGTH + 1);
+  });
+
+  it('returns reviewSample as null when the page only provides JSON-LD', () => {
+    const jsonLd = {
+      '@context': 'https://schema.org',
+      '@type': 'Book',
+      name: 'JSON-LD Only Book',
+    };
+    const html = `<html><head><script type="application/ld+json">${JSON.stringify(jsonLd)}</script></head></html>`;
+
+    const page = parseCatalogBookPageWithReviews(html, '888003');
+    expect(page.book.title).toBe('JSON-LD Only Book');
+    expect(page.reviewSample).toBeNull();
+  });
+
+  it('strips additional invisible characters before URL redaction and keeps flag emojis intact on truncation', () => {
+    const flagFiller = `${'a'.repeat(MAXIMUM_REVIEW_LENGTH - 1)}🇧🇷trailing`;
+    const html = buildPageWithApollo({
+      ROOT_QUERY: {
+        getReviews: {
+          totalCount: 2,
+          edges: [{ node: { __ref: 'Review:hidden-url' } }, { node: { __ref: 'Review:flag' } }],
+        },
+      },
+      'Book:sanitize': { legacyId: '888004', title: 'Sanitized Book' },
+      'Review:hidden-url': {
+        rating: 4,
+        text: 'Check ht\u00adtps://evil.test/x \u061c\u180e\u{e0100}clean',
+      },
+      'Review:flag': {
+        rating: 5,
+        text: flagFiller,
+      },
+    });
+
+    const page = parseCatalogBookPageWithReviews(html, '888004');
+    const [hiddenUrlReview, flagReview] = page.reviewSample?.reviews ?? [];
+
+    expect(hiddenUrlReview?.text).toBe('Check [link removed] clean');
+    expect(flagReview?.isTruncated).toBe(true);
+    expect(flagReview?.text.endsWith('🇧🇷…')).toBe(true);
+  });
+
+  it('does not match another work whose identifier only shares a prefix', () => {
+    const html = buildPageWithApollo({
+      ROOT_QUERY: {
+        'getBookByLegacyId({"legacyId":"888005"})': { __ref: 'Book:kca-888005' },
+        'getReviews({"filters":{"resourceId":"kca://work/8881"}})': {
+          totalCount: 50,
+          edges: [{ node: { __ref: 'Review:other' } }],
+        },
+      },
+      'Book:kca-888005': {
+        legacyId: '888005',
+        title: 'Target Book',
+        work: { __ref: 'Work:kca://work/888' },
+      },
+      'Work:kca://work/888': {
+        id: 'kca://work/888',
+      },
+      'Review:other': {
+        rating: 1,
+        text: 'Belongs to work 8881',
+      },
+    });
+
+    const page = parseCatalogBookPageWithReviews(html, '888005');
+    expect(page.book.title).toBe('Target Book');
+    expect(page.reviewSample).toBeNull();
   });
 });

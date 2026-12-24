@@ -7,6 +7,7 @@ import {
   GoodreadsError,
   InvalidCredentialsError,
   NotSignedInError,
+  TemporarilyUnavailableError,
   UnexpectedPageError,
   UnreachableError,
   VerificationRequiredError,
@@ -293,7 +294,7 @@ describe('openHttpLibraryReader', () => {
     expect(savedWafCookies).toHaveLength(1);
   });
 
-  it.each([202, 403, 503])('throws AccessBlockedError on HTTP %i', async (status) => {
+  it.each([202, 403])('throws AccessBlockedError on HTTP %i', async (status) => {
     const cookieJar = await createSignedInCookieJar();
     const { store } = createMemoryCookieStore(cookieJar);
     const reader = await openHttpLibraryReader({
@@ -306,6 +307,61 @@ describe('openHttpLibraryReader', () => {
     await expect(reader.readPage(1)).rejects.toThrow(AccessBlockedError);
     await reader.close();
     expect(store.save).not.toHaveBeenCalled();
+  });
+
+  it.each([429, 503])(
+    'retries HTTP %i up to 3 attempts and throws TemporarilyUnavailableError without suggesting login',
+    async (status) => {
+      const cookieJar = await createSignedInCookieJar();
+      const { store } = createMemoryCookieStore(cookieJar);
+      const fetchMock = vi.fn<HttpClient['fetch']>(async (url) => ({
+        ...createResponse({ status, url }),
+        headers: new Headers({ 'retry-after': '5' }),
+      }));
+      const reader = await openHttpLibraryReader({
+        cookieStore: store,
+        createClient: () => ({ fetch: fetchMock }),
+        retryPolicy: { sleep: async () => undefined, random: () => 0 },
+      });
+
+      await expect(reader.readPage(1)).rejects.toThrow(TemporarilyUnavailableError);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      try {
+        await reader.readPage(1);
+      } catch (error) {
+        expect(error).toBeInstanceOf(TemporarilyUnavailableError);
+        expect((error as TemporarilyUnavailableError).status).toBe(status);
+        expect((error as TemporarilyUnavailableError).retryAfterSeconds).toBe(5);
+        expect((error as Error).message).not.toContain('goodreads_login');
+      }
+
+      await reader.close();
+      expect(store.save).not.toHaveBeenCalled();
+    },
+  );
+
+  it('recovers when a 429 or 503 library read succeeds on retry', async () => {
+    const cookieJar = await createSignedInCookieJar();
+    const { store } = createMemoryCookieStore(cookieJar);
+    const responses = [
+      createResponse({ status: 429, url: libraryUrl(1) }),
+      createResponse({ status: 503, url: libraryUrl(1) }),
+      createResponse({ status: 200, url: libraryUrl(1), body: LIBRARY_HTML }),
+    ];
+    const fetchMock = vi.fn<HttpClient['fetch']>(
+      async () => responses.shift() ?? createResponse({ status: 500, url: libraryUrl(1) }),
+    );
+    const reader = await openHttpLibraryReader({
+      cookieStore: store,
+      createClient: () => ({ fetch: fetchMock }),
+      retryPolicy: { sleep: async () => undefined, random: () => 0 },
+    });
+
+    expect(await reader.readPage(1)).toBe(LIBRARY_HTML);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await reader.close();
+    expect(store.save).toHaveBeenCalledOnce();
   });
 
   it('throws NotSignedInError when HTTP 200 contains a sign-in page', async () => {
