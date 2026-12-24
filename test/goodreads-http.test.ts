@@ -237,6 +237,10 @@ describe('openHttpLibraryReader', () => {
 
   it('solves an AWS WAF challenge, saves aws-waf-token and retries the library page', async () => {
     const cookieJar = await createSignedInCookieJar();
+    await cookieJar.setCookie(
+      'aws-waf-token=stale-token; Domain=www.goodreads.com; Path=/; Secure; SameSite=Lax',
+      GOODREADS_URL,
+    );
     const { store, savedJars } = createMemoryCookieStore(cookieJar);
     let libraryRequests = 0;
     const fetchMock = vi.fn<HttpClient['fetch']>(async (url, init) => {
@@ -280,6 +284,11 @@ describe('openHttpLibraryReader', () => {
     expect(store.save).toHaveBeenCalledOnce();
     const savedHeader = savedJars[0]?.getCookieStringSync(libraryUrl(1));
     expect(savedHeader).toContain('aws-waf-token=solved-token');
+    expect(savedHeader).not.toContain('aws-waf-token=stale-token');
+    const savedWafCookies = savedJars[0]
+      ?.getCookiesSync(libraryUrl(1))
+      .filter((cookie) => cookie.key === 'aws-waf-token');
+    expect(savedWafCookies).toHaveLength(1);
   });
 
   it.each([202, 403, 503])('throws AccessBlockedError on HTTP %i', async (status) => {

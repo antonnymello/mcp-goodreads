@@ -184,6 +184,12 @@ const readBodyText = async (response: HttpResponseLike): Promise<string> => {
 };
 
 const saveWafToken = async (cookieJar: CookieJar, token: string): Promise<void> => {
+  const cookies = await cookieJar.store.getAllCookies();
+  for (const cookie of cookies) {
+    if (cookie.key === WAF_TOKEN_COOKIE) {
+      await cookieJar.store.removeCookie(cookie.domain, cookie.path, cookie.key);
+    }
+  }
   await cookieJar.setCookie(
     `${WAF_TOKEN_COOKIE}=${token}; Domain=goodreads.com; Path=/; Secure; SameSite=Lax`,
     GOODREADS_URL,
