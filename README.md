@@ -17,9 +17,8 @@ Unofficial. Not affiliated with Goodreads or Amazon. Version 0.1 is read-only. U
 
 You need:
 
-- A computer with a graphical desktop (a window has to open).
 - [Node.js](https://nodejs.org) 20.19 or newer.
-- Chrome, Edge, Brave or Chromium already installed. No browser is downloaded.
+- Only if you sign in through the browser window: a graphical desktop and Chrome, Edge, Brave or Chromium already installed (no browser is downloaded). If you set `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` in `.env`, the server runs over HTTP with no browser and no graphical desktop.
 
 It runs on your computer (a local "stdio" MCP server). It works with desktop and terminal apps such as Claude Desktop, Claude Code, Cursor and Codex. It does **not** work with claude.ai in the browser, the mobile apps or ChatGPT on the web.
 
@@ -58,35 +57,47 @@ The last command only starts the server, which then waits for an AI app to talk 
 
 ## First use
 
-1. Ask your AI app: "Sign me in to Goodreads."
+There are two ways to sign in. Both save your session cookies locally to `~/.mcp-goodreads/cookies.json`.
+
+### Option 1: Browser window (default without `.env`)
+
+1. Ask your AI app: "Sign me in to Goodreads." (Or call `goodreads_login` with `method: "browser"` to force the window.)
 2. A browser window opens on Goodreads' own sign-in page. Sign in there. Never type your password in the chat.
-3. The window closes when sign-in is detected. If the AI says it is still waiting, tell it when you have finished. The window stays open for up to 10 minutes.
+3. Once sign-in is detected, the server saves the cookies to `~/.mcp-goodreads/cookies.json` and closes the window. If the AI says it is still waiting, tell it when you have finished. The window stays open for up to 10 minutes.
 4. Ask about your books.
 
 "Sign in with Google" may be refused by Google in an automated window. If so, sign in with email, Amazon or Apple.
 
-A visible window also opens when your library is read. This is expected: Goodreads refuses invisible browsers, and this project does not disguise itself. The library is then kept in memory for 15 minutes. To see recent changes sooner, ask the AI to refresh your books. Large libraries take longer, and the AI may ask you to wait and try again.
+### Option 2: Email and password via `.env` (no browser required)
+
+1. Copy `.env.example` to `.env` in the project directory (or in the directory where the server starts) and fill in `GOODREADS_EMAIL` and `GOODREADS_PASSWORD`. You can also pass them through the `env` field of your MCP server configuration. Never type your password in the chat.
+2. Call `goodreads_login` (with `method: "auto"` or `method: "credentials"`).
+3. If Goodreads requires CAPTCHA or 2FA, call `goodreads_login` with `method: "browser"` to complete verification in the browser window.
+
+### Reading your library
+
+After sign-in, every library read happens over HTTP using `impit` (with Chrome browser emulation) and the session cookies saved in `~/.mcp-goodreads/cookies.json`. No browser window opens during reads. The library is then kept in memory for 15 minutes. To see recent changes sooner, ask the AI to refresh your books. Large libraries take longer, and the AI may ask you to wait and try again.
 
 ## Tools
 
-| Tool                      | What it does                                                                               |
-| ------------------------- | ------------------------------------------------------------------------------------------ |
-| `goodreads_login`         | Opens the Goodreads sign-in window.                                                        |
-| `goodreads_logout`        | Deletes the session stored on your computer. Your Goodreads account does not change.       |
-| `goodreads_list_shelves`  | Lists your shelves and how many books each has.                                            |
-| `goodreads_list_books`    | Lists, searches, filters and sorts your books.                                             |
-| `goodreads_get_book`      | Shows everything about one book in your library, including your review and reading dates.  |
-| `goodreads_reading_stats` | Books and pages read, ratings, books per year and top authors, based on your `read` shelf. |
+| Tool                      | What it does                                                                                                                                                                                                                                |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `goodreads_login`         | Signs in to Goodreads and saves session cookies locally. Supports `method`: `"auto"` (default: uses `.env` if set, otherwise opens the browser window), `"credentials"` (HTTP login using `.env`), or `"browser"` (browser sign-in window). |
+| `goodreads_logout`        | Deletes the session stored on your computer. Your Goodreads account does not change.                                                                                                                                                        |
+| `goodreads_list_shelves`  | Lists your shelves and how many books each has.                                                                                                                                                                                             |
+| `goodreads_list_books`    | Lists, searches, filters and sorts your books.                                                                                                                                                                                              |
+| `goodreads_get_book`      | Shows everything about one book in your library, including your review and reading dates.                                                                                                                                                   |
+| `goodreads_reading_stats` | Books and pages read, ratings, books per year and top authors, based on your `read` shelf.                                                                                                                                                  |
 
 ## Privacy and security
 
-- **Password.** You type it only on Goodreads' page (or the sign-in provider you pick). This server has no code that reads it.
-- **Session.** It is stored in a separate browser profile at `~/.mcp-goodreads/browser-profile`, apart from your everyday browser. Anyone with access to your computer account could use that folder, so treat it like a logged-in browser. Sign out to delete it.
-- **Read-only.** There are no tools that write to Goodreads. While reading your library, the browser blocks every request that could send data, except to the browser check Goodreads itself requires.
+- **Password.** When you sign in through the browser window, you type your password only on Goodreads' page (or the sign-in provider you pick) and this server never sees it. When you use `.env`, your password stays in the local `.env` file (ignored by Git) and is sent only over HTTPS to Goodreads' sign-in form. It is never returned to the AI chat or written to logs.
+- **Session.** Session cookies are stored at `~/.mcp-goodreads/cookies.json` (mode `0600` inside a `0700` directory) and restricted to `goodreads.com` domains. Browser-window sign-in also keeps a separate browser profile at `~/.mcp-goodreads/browser-profile`, apart from your everyday browser. Anyone with access to your computer account could use these files, so treat them like a logged-in session. Running `goodreads_logout` deletes both.
+- **Read-only.** There are no tools that write to Goodreads. Library reads send only HTTP `GET` requests via `impit`.
 - **Where your data goes.** From Goodreads to your computer, then to the AI app you chose, which handles it under its own privacy policy. There is no server of ours and no telemetry.
 - **Private notes.** They are returned only when the AI explicitly asks for them for a book, and it is instructed to do that only when you request them.
 
-To check this yourself, start with [`goodreads-browser.ts`](src/goodreads/goodreads-browser.ts) and [`create-server.ts`](src/mcp/create-server.ts).
+To check this yourself, start with [`goodreads-http.ts`](src/goodreads/goodreads-http.ts), [`cookie-store.ts`](src/goodreads/cookie-store.ts), [`goodreads-browser.ts`](src/goodreads/goodreads-browser.ts) and [`create-server.ts`](src/mcp/create-server.ts).
 
 ## Before you use it
 
@@ -99,20 +110,23 @@ To check this yourself, start with [`goodreads-browser.ts`](src/goodreads/goodre
 - Read-only. Writing reviews is **planned**, always with your confirmation. It is not available yet.
 - It reads only your own library, up to 10,000 books.
 - It has been tested only on Linux with Brave so far. macOS, Windows and other browsers should work, but reports are welcome.
-- It needs a graphical desktop, so it will not run on a headless server.
+- It works on headless servers when you sign in with `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` in `.env` (HTTP mode). A graphical desktop is needed only if you use browser-window sign-in or when Goodreads requires CAPTCHA/2FA.
 
 ## Troubleshooting
 
-| Problem                                    | What to do                                                                                                                                                                                          |
-| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| "Not signed in to Goodreads"               | Ask the AI to sign you in.                                                                                                                                                                          |
-| "No supported browser found"               | Install Chrome, Edge, Brave or Chromium. If it is in an unusual place, set the `GOODREADS_BROWSER_PATH` environment variable to the browser's program file. On Windows, Chromium always needs this. |
-| The server does not start on Windows       | Use the command `cmd` with the arguments `/c npx -y mcp-goodreads`.                                                                                                                                 |
-| Chromium installed as a Snap does not open | Snap may block access to the session folder. Install Chrome, Edge or Brave instead.                                                                                                                 |
-| "Goodreads did not serve the page"         | Wait a few minutes and try again. If it continues, sign out and sign in again.                                                                                                                      |
-| "Could not open the browser window"        | Close any other window opened by mcp-goodreads, including one from a second AI app. Check that you have a graphical desktop. On Linux without systemd, also add your `DISPLAY` and `XAUTHORITY` values to the server's `env` configuration. |
-| "A Goodreads sign-in window is still open" | Finish signing in, or close that window.                                                                                                                                                            |
-| "did not have the expected book data"      | Check your library on goodreads.com. If it has books, Goodreads may have changed its pages.                                                                                                         |
+| Problem                                                       | What to do                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| "Not signed in to Goodreads"                                  | Ask the AI to sign you in.                                                                                                                                                                                                                  |
+| "No supported browser found"                                  | Install Chrome, Edge, Brave or Chromium. If it is in an unusual place, set the `GOODREADS_BROWSER_PATH` environment variable to the browser's program file. On Windows, Chromium always needs this.                                         |
+| The server does not start on Windows                          | Use the command `cmd` with the arguments `/c npx -y mcp-goodreads`.                                                                                                                                                                         |
+| Chromium installed as a Snap does not open                    | Snap may block access to the session folder. Install Chrome, Edge or Brave instead.                                                                                                                                                         |
+| "Goodreads rejected the email or password"                    | Check `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` in `.env` or your MCP server `env` configuration, then try again.                                                                                                                          |
+| "Goodreads required additional verification (CAPTCHA or 2FA)" | Call `goodreads_login` with `method: "browser"` to complete verification in the browser window.                                                                                                                                             |
+| "GOODREADS_EMAIL and GOODREADS_PASSWORD are not configured"   | Set both variables in `.env` (see `.env.example`) or in your MCP server `env` config, or call `goodreads_login` with `method: "browser"`.                                                                                                   |
+| "Goodreads did not serve the page"                            | Wait a few minutes and try again. If it continues, call `goodreads_login` with `method: "browser"` to renew the session or complete verification.                                                                                           |
+| "Could not open the browser window"                           | Close any other window opened by mcp-goodreads, including one from a second AI app. Check that you have a graphical desktop. On Linux without systemd, also add your `DISPLAY` and `XAUTHORITY` values to the server's `env` configuration. |
+| "A Goodreads sign-in window is still open"                    | Finish signing in, or close that window.                                                                                                                                                                                                    |
+| "did not have the expected book data"                         | Check your library on goodreads.com. If it has books, Goodreads may have changed its pages.                                                                                                                                                 |
 
 To set the browser path, add it to the server's configuration:
 

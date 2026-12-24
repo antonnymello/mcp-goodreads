@@ -3,9 +3,12 @@ dist/
 *.tgz
 *.mcpb
 .env*
+!.env.example
 
 # Goodreads exports, captures and sessions never belong here
 *.csv
 *.har
+cookies.json
+*.cookies.json
 browser-profile/
 .claude/
