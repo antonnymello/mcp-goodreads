@@ -137,7 +137,7 @@ describe('buildImpitOptions', () => {
     const options = buildImpitOptions(cookieJar);
 
     expect(options).toMatchObject({
-      browser: 'chrome',
+      browser: 'chrome157',
       http3: true,
       ignoreTlsErrors: false,
       followRedirects: false,

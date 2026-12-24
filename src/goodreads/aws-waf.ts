@@ -17,11 +17,14 @@ const API_VERSION_PATTERN = /apiVersion['"]?\s*:\s*function\(\)\s*\{\s*return\s*
 const BANDWIDTH_SIZES_PATTERN =
   /networkBandwidthSizes['"]?\s*:\s*function\(\)\s*\{\s*return\s*['"]([\d,]+)['"]/;
 const DEFAULT_BANDWIDTH_SIZES = [1024, 10240, 102400, 1048576, 10485760];
+// Public constant shipped in the AWS WAF challenge.js, not a secret.
 const FINGERPRINT_KEY = Buffer.from(
   '6f71a512b1e035eaab53d8be73120d3fb68a0ca346b9560aab3e5cdf753d5e98',
   'hex',
 );
-const DEFAULT_USER_AGENT =
+const SOLUTION_TIME_LIMIT_MS = 10_000;
+// Must match the user agent sent by IMPIT_BROWSER in goodreads-http.ts.
+export const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36';
 const SCRYPT_CHALLENGE_TYPE = 'h72f957df656e80ba55f5d8ce2e8c7ccb59687dba3bfb273d54b08a261b2f3002';
 const HASH_CHALLENGE_TYPE = 'h7b0c470f0cfe3a80a9e26526ad185f484f6817d0832712a4a37a908786a6a67f';
@@ -75,7 +78,8 @@ const PLUGINS = [
   { name: 'WebKit built-in PDF', str: 'WebKit built-in PDF ' },
 ];
 
-type WafChallengeKind = 'scrypt' | 'hash' | 'bandwidth';
+type ProofOfWorkKind = 'scrypt' | 'hash';
+type WafChallengeKind = ProofOfWorkKind | 'bandwidth';
 
 const CHALLENGE_KINDS: Record<string, WafChallengeKind> = {
   [SCRYPT_CHALLENGE_TYPE]: 'scrypt',
@@ -99,6 +103,15 @@ type WafChallengeInputs = {
   challengeType: string;
   difficulty: number;
 };
+
+type WafVerifyRequest = {
+  url: string;
+  contentType: string;
+  body: string;
+};
+
+const createWafError = (reason: string): AccessBlockedError =>
+  new AccessBlockedError(`AWS WAF challenge: ${reason}`);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -206,7 +219,7 @@ const crc32 = (text: string): string => {
       crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
     }
   }
-  return ((crc ^ 0xffffffff) >>> 0).toString(16).toUpperCase();
+  return ((crc ^ 0xffffffff) >>> 0).toString(16).toUpperCase().padStart(8, '0');
 };
 
 const encryptFingerprint = (fingerprintText: string): string => {
@@ -338,32 +351,25 @@ const matchesDifficulty = (digest: Buffer, difficulty: number): boolean => {
   return (nextByte & mask) === 0;
 };
 
-const solveHashChallenge = (
-  challengeInput: string,
-  checksum: string,
-  difficulty: number,
-): string => {
-  const prefix = `${challengeInput}${checksum}`;
-  let counter = 0;
-  while (true) {
-    counter += 1;
-    const digest = createHash('sha256').update(`${prefix}${counter}`).digest();
-    if (matchesDifficulty(digest, difficulty)) return counter.toString();
-  }
+const PROOF_OF_WORK_DIGESTS: Record<ProofOfWorkKind, (text: string, checksum: string) => Buffer> = {
+  hash: (text) => createHash('sha256').update(text).digest(),
+  scrypt: (text, checksum) => scryptSync(text, checksum, 16, { N: 128, r: 8, p: 1 }),
 };
 
-const solveScryptChallenge = (
-  challengeInput: string,
+const solveProofOfWork = (
+  kind: ProofOfWorkKind,
+  { challenge, difficulty }: WafChallengeInputs,
   checksum: string,
-  difficulty: number,
 ): string => {
-  const prefix = `${challengeInput}${checksum}`;
-  let counter = 0;
-  while (true) {
-    counter += 1;
-    const digest = scryptSync(`${prefix}${counter}`, checksum, 16, { N: 128, r: 8, p: 1 });
-    if (matchesDifficulty(digest, difficulty)) return counter.toString();
+  const createDigest = PROOF_OF_WORK_DIGESTS[kind];
+  const prefix = `${challenge.input}${checksum}`;
+  const deadline = Date.now() + SOLUTION_TIME_LIMIT_MS;
+  for (let counter = 1; Date.now() < deadline; counter += 1) {
+    if (matchesDifficulty(createDigest(`${prefix}${counter}`, checksum), difficulty)) {
+      return counter.toString();
+    }
   }
+  throw createWafError(`no solution found in time for difficulty ${difficulty}`);
 };
 
 const createChallengeMetrics = (): Record<string, unknown>[] => [
@@ -417,82 +423,103 @@ const parseTokenResponse = (text: string | null): string | null => {
   }
 };
 
+const parseJson = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+
+const fetchChallengeScript = async (
+  client: HttpClient,
+  { challengeScriptUrl }: WafChallengePage,
+  referer: string,
+): Promise<WafChallengeScript> => {
+  const text = await fetchWafText(client, challengeScriptUrl, {
+    method: 'GET',
+    headers: { referer },
+  });
+  const script = text === null ? null : parseChallengeScript(text);
+  if (script === null) throw createWafError('unrecognized challenge script');
+  return script;
+};
+
+const fetchChallengeInputs = async (
+  client: HttpClient,
+  { endpoint }: WafChallengePage,
+  { apiVersion }: WafChallengeScript,
+  referer: string,
+): Promise<WafChallengeInputs> => {
+  const text = await fetchWafText(
+    client,
+    `${endpoint}/inputs?client=browser&v=${encodeURIComponent(apiVersion)}`,
+    { method: 'GET', headers: { referer } },
+  );
+  const inputs = text === null ? null : parseChallengeInputs(parseJson(text));
+  if (inputs === null) throw createWafError('unrecognized challenge inputs');
+  return inputs;
+};
+
+const createBandwidthRequest = (
+  endpoint: string,
+  { challenge, difficulty }: WafChallengeInputs,
+  { bandwidthSizes }: WafChallengeScript,
+  metadata: Record<string, unknown>,
+): WafVerifyRequest => {
+  const solutionData = Buffer.alloc(bandwidthSizes[difficulty - 1] ?? 1024).toString('base64');
+  const boundary = `----WebKitFormBoundary${randomBytes(8).toString('hex')}`;
+  const query = challenge.region ? `?region=${encodeURIComponent(challenge.region)}` : '';
+  return {
+    url: `${endpoint}/mp_verify${query}`,
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    body: createMultipartBody(boundary, JSON.stringify(metadata), solutionData),
+  };
+};
+
 export const solveAwsWafChallenge = async (options: {
   client: HttpClient;
   html: string;
   domain?: string;
   userAgent?: string;
-}): Promise<string | null> => {
+}): Promise<string> => {
   const { client, html, domain = 'www.goodreads.com', userAgent = DEFAULT_USER_AGENT } = options;
   const page = parseWafChallengePage(html);
-  if (page === null) return null;
+  if (page === null) throw createWafError('unrecognized challenge page');
 
   const referer = `https://${domain}/`;
-  const challengeScriptText = await fetchWafText(client, page.challengeScriptUrl, {
-    method: 'GET',
-    headers: { referer },
-  });
-  if (challengeScriptText === null) return null;
-  const challengeScript = parseChallengeScript(challengeScriptText);
-  if (challengeScript === null) return null;
-
-  const inputsText = await fetchWafText(
-    client,
-    `${page.endpoint}/inputs?client=browser&v=${encodeURIComponent(challengeScript.apiVersion)}`,
-    { method: 'GET', headers: { referer } },
-  );
-  if (inputsText === null) return null;
-  let inputsValue: unknown;
-  try {
-    inputsValue = JSON.parse(inputsText);
-  } catch {
-    return null;
-  }
-  const inputs = parseChallengeInputs(inputsValue);
-  if (inputs === null) return null;
+  const script = await fetchChallengeScript(client, page, referer);
+  const inputs = await fetchChallengeInputs(client, page, script, referer);
   const kind = CHALLENGE_KINDS[inputs.challengeType];
-  if (kind === undefined) return null;
+  if (kind === undefined) throw createWafError('unknown challenge type');
 
   const { checksum, present } = createFingerprint(userAgent);
-  const metadataBase = {
+  const metadata = {
     challenge: inputs.challenge,
-    solution: null as string | null,
+    solution: kind === 'bandwidth' ? null : solveProofOfWork(kind, inputs, checksum),
     signals: [{ name: 'Zoey', value: { Present: present } }],
     checksum,
     metrics: createChallengeMetrics(),
     client: 'Browser',
     domain,
     goku_props: page.gokuProps,
-    v: challengeScript.apiVersion,
+    v: script.apiVersion,
   };
+  const { url, contentType, body } =
+    kind === 'bandwidth'
+      ? createBandwidthRequest(page.endpoint, inputs, script, metadata)
+      : {
+          url: `${page.endpoint}/verify`,
+          contentType: 'application/json',
+          body: JSON.stringify(metadata),
+        };
 
-  let responseText: string | null;
-  if (kind === 'bandwidth') {
-    const size = challengeScript.bandwidthSizes[inputs.difficulty - 1] ?? 1024;
-    const solutionData = Buffer.alloc(size).toString('base64');
-    const boundary = `----WebKitFormBoundary${randomBytes(8).toString('hex')}`;
-    const body = createMultipartBody(boundary, JSON.stringify(metadataBase), solutionData);
-    const query = inputs.challenge.region
-      ? `?region=${encodeURIComponent(inputs.challenge.region)}`
-      : '';
-    responseText = await fetchWafText(client, `${page.endpoint}/mp_verify${query}`, {
-      method: 'POST',
-      headers: { referer, 'content-type': `multipart/form-data; boundary=${boundary}` },
-      body,
-    });
-  } else {
-    const solution =
-      kind === 'scrypt'
-        ? solveScryptChallenge(inputs.challenge.input, checksum, inputs.difficulty)
-        : solveHashChallenge(inputs.challenge.input, checksum, inputs.difficulty);
-    responseText = await fetchWafText(client, `${page.endpoint}/verify`, {
-      method: 'POST',
-      headers: { referer, 'content-type': 'application/json' },
-      body: JSON.stringify({ ...metadataBase, solution }),
-    });
-  }
-
+  const responseText = await fetchWafText(client, url, {
+    method: 'POST',
+    headers: { referer, 'content-type': contentType },
+    body,
+  });
   const token = parseTokenResponse(responseText);
-  if (token === null) throw new AccessBlockedError('AWS WAF challenge was not solved');
+  if (token === null) throw createWafError('solution was rejected');
   return token;
 };

@@ -25,6 +25,8 @@ export const BOOKS_PER_PAGE = 100;
 export const GOODREADS_URL = 'https://www.goodreads.com';
 export const SIGNED_IN_SELECTOR = 'a[href*="/review/list/"][href*="nav_mybooks"]';
 
+// Pinned so the user agent stays equal to DEFAULT_USER_AGENT in aws-waf.ts.
+const IMPIT_BROWSER = 'chrome157';
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAXIMUM_REDIRECTS = 10;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -78,7 +80,7 @@ export const libraryUrl = (pageNumber: number): string => {
 };
 
 export const buildImpitOptions = (cookieJar: CookieJar): ImpitOptions => ({
-  browser: 'chrome',
+  browser: IMPIT_BROWSER,
   http3: true,
   ignoreTlsErrors: false,
   cookieJar,
@@ -188,6 +190,19 @@ const saveWafToken = async (cookieJar: CookieJar, token: string): Promise<void> 
   );
 };
 
+const solveWafChallenge = async (
+  client: HttpClient,
+  html: string,
+  domain: string,
+): Promise<string> => {
+  try {
+    return await solveAwsWafChallenge({ client, html, domain });
+  } catch (error) {
+    if (error instanceof AccessBlockedError) throw error;
+    throw new AccessBlockedError('AWS WAF challenge: could not reach the verification endpoint');
+  }
+};
+
 const fetchWithWafRecovery = async (
   client: HttpClient,
   cookieJar: CookieJar,
@@ -203,15 +218,7 @@ const fetchWithWafRecovery = async (
   }
   const targetUrl = resolveUrl(response.url, GOODREADS_URL);
   const domain = targetUrl?.hostname ?? 'www.goodreads.com';
-  let token: string | null;
-  try {
-    token = await solveAwsWafChallenge({ client, html, domain });
-  } catch {
-    throw new AccessBlockedError(`HTTP ${response.status}`);
-  }
-  if (token === null) {
-    throw new AccessBlockedError(`HTTP ${response.status}`);
-  }
+  const token = await solveWafChallenge(client, html, domain);
   await saveWafToken(cookieJar, token);
 
   const isGet = (init?.method ?? 'GET').toUpperCase() === 'GET';

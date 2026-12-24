@@ -1,6 +1,15 @@
-import { describe, expect, it, vi } from 'vitest';
-import { solveAwsWafChallenge } from '../src/goodreads/aws-waf.js';
-import type { HttpClient, HttpResponseLike } from '../src/goodreads/goodreads-http.js';
+import { createHash, scryptSync } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { CookieJar } from 'tough-cookie';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_USER_AGENT, solveAwsWafChallenge } from '../src/goodreads/aws-waf.js';
+import { AccessBlockedError } from '../src/goodreads/errors.js';
+import {
+  createImpitClient,
+  type HttpClient,
+  type HttpResponseLike,
+} from '../src/goodreads/goodreads-http.js';
 
 const ENDPOINT = 'https://abc.def.sa-east-1.token.awswaf.com/abc/def/ghi';
 const CHALLENGE_HTML = `
@@ -27,6 +36,36 @@ const createResponse = (url: string, body: string, status = 200): HttpResponseLi
   url,
   headers: new Headers(),
   text: async () => body,
+});
+
+const HASH_CHALLENGE_TYPE = 'h7b0c470f0cfe3a80a9e26526ad185f484f6817d0832712a4a37a908786a6a67f';
+const SCRYPT_CHALLENGE_TYPE = 'h72f957df656e80ba55f5d8ce2e8c7ccb59687dba3bfb273d54b08a261b2f3002';
+
+const createProofOfWorkClient = (challengeType: string, difficulty: number) => {
+  const verifyBodies: string[] = [];
+  const fetch: HttpClient['fetch'] = async (url, init) => {
+    if (url === `${ENDPOINT}/challenge.js`) return createResponse(url, CHALLENGE_SCRIPT);
+    if (url.includes('/inputs?client=browser')) {
+      return createResponse(
+        url,
+        JSON.stringify({
+          challenge: { input: 'invented-input' },
+          challenge_type: challengeType,
+          difficulty,
+        }),
+      );
+    }
+    if (url === `${ENDPOINT}/verify` && typeof init?.body === 'string') {
+      verifyBodies.push(init.body);
+      return createResponse(url, JSON.stringify({ token: 'solved-token' }));
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+  return { client: { fetch }, verifyBodies };
+};
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 describe('solveAwsWafChallenge', () => {
@@ -99,45 +138,91 @@ describe('solveAwsWafChallenge', () => {
     expect(Buffer.from(solutionData ?? '', 'base64')).toHaveLength(102400);
   });
 
-  it('solves the hash challenge through the JSON verify endpoint', async () => {
-    const fetchMock = vi.fn<HttpClient['fetch']>(async (url) => {
-      if (url === `${ENDPOINT}/challenge.js`) {
-        return createResponse(url, CHALLENGE_SCRIPT);
-      }
-      if (url.includes('/inputs?client=browser')) {
-        return createResponse(
-          url,
-          JSON.stringify({
-            challenge: { input: 'invented-hash-input' },
-            challenge_type: 'h7b0c470f0cfe3a80a9e26526ad185f484f6817d0832712a4a37a908786a6a67f',
-            difficulty: 8,
-          }),
-        );
-      }
-      if (url === `${ENDPOINT}/verify`) {
-        return createResponse(url, JSON.stringify({ token: 'hash-token', inputs: null }));
-      }
-      throw new Error(`Unexpected URL: ${url}`);
-    });
+  it.each([
+    {
+      name: 'hash',
+      challengeType: HASH_CHALLENGE_TYPE,
+      digest: (text: string) => createHash('sha256').update(text).digest(),
+    },
+    {
+      name: 'scrypt',
+      challengeType: SCRYPT_CHALLENGE_TYPE,
+      digest: (text: string, checksum: string) =>
+        scryptSync(text, checksum, 16, { N: 128, r: 8, p: 1 }),
+    },
+  ])('submits a valid $name solution', async ({ challengeType, digest }) => {
+    const { client, verifyBodies } = createProofOfWorkClient(challengeType, 8);
 
-    const token = await solveAwsWafChallenge({
-      client: { fetch: fetchMock },
-      html: CHALLENGE_HTML,
-    });
+    const token = await solveAwsWafChallenge({ client, html: CHALLENGE_HTML });
 
-    expect(token).toBe('hash-token');
+    expect(token).toBe('solved-token');
+    const { solution, checksum } = JSON.parse(verifyBodies[0] ?? '') as {
+      solution: string;
+      checksum: string;
+    };
+    expect(digest(`invented-input${checksum}${solution}`, checksum)[0]).toBe(0);
+  });
+
+  it('always sends an eight-character checksum', async () => {
+    const { client, verifyBodies } = createProofOfWorkClient(HASH_CHALLENGE_TYPE, 1);
+
+    for (let attempt = 0; attempt < 300; attempt += 1) {
+      await solveAwsWafChallenge({ client, html: CHALLENGE_HTML });
+    }
+
+    const checksums = verifyBodies.map(
+      (body) => (JSON.parse(body) as { checksum: string }).checksum,
+    );
+    expect(checksums.filter((checksum) => !/^[0-9A-F]{8}$/.test(checksum))).toEqual([]);
+  });
+
+  it.each([HASH_CHALLENGE_TYPE, SCRYPT_CHALLENGE_TYPE])(
+    'gives up when the difficulty cannot be solved in time (%s)',
+    async (challengeType) => {
+      const { client, verifyBodies } = createProofOfWorkClient(challengeType, 1000);
+      let now = 0;
+      vi.spyOn(Date, 'now').mockImplementation(() => {
+        now += 1000;
+        return now;
+      });
+
+      const solving = solveAwsWafChallenge({ client, html: CHALLENGE_HTML });
+
+      await expect(solving).rejects.toThrow(/no solution found in time/);
+      expect(verifyBodies).toEqual([]);
+    },
+  );
+
+  it('reports an unknown challenge type', async () => {
+    const { client } = createProofOfWorkClient('rotated-type', 1);
+
+    const solving = solveAwsWafChallenge({ client, html: CHALLENGE_HTML });
+
+    await expect(solving).rejects.toThrow(AccessBlockedError);
+    await expect(solving).rejects.toThrow(/unknown challenge type/);
+  });
+
+  it('uses the same user agent in the fingerprint and in HTTP requests', async () => {
+    const server = createServer((request, response) => {
+      response.end(request.headers['user-agent']);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const response = await createImpitClient(new CookieJar()).fetch(`http://127.0.0.1:${port}/`);
+      expect(await response.text()).toBe(DEFAULT_USER_AGENT);
+    } finally {
+      server.close();
+    }
   });
 
   it('refuses a challenge script served from outside the AWS WAF token hosts', async () => {
     const fetchMock = vi.fn<HttpClient['fetch']>(async (url) => createResponse(url, ''));
     const html = CHALLENGE_HTML.replace(ENDPOINT, 'https://attacker.example.test/waf');
 
-    const token = await solveAwsWafChallenge({
-      client: { fetch: fetchMock },
-      html,
-    });
+    const solving = solveAwsWafChallenge({ client: { fetch: fetchMock }, html });
 
-    expect(token).toBeNull();
+    await expect(solving).rejects.toThrow(AccessBlockedError);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
