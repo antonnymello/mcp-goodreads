@@ -276,6 +276,19 @@ describe('buildNextReadingSessions', () => {
     expect(next([older, { ...newer, endedDate: finishedOn }])).toMatchObject({ hasChanged: false });
   });
 
+  it('rejects a finish date earlier than the session start date', () => {
+    const startedLater = buildReadingSession({
+      id: 'started-later',
+      state: 'IN_PROGRESS',
+      startedDate: { year: 2026, month: 12, day: 24 },
+      endedDate: null,
+    });
+
+    expect(() => next([startedLater])).toThrow(
+      new GoodreadsError('finished_on cannot be earlier than the reading start date.'),
+    );
+  });
+
   it.each([[[older, newer]], [[newer, older]]])(
     'replaces only the most recent finish date, and only when asked',
     (sessions) => {
@@ -482,6 +495,22 @@ describe('submitReview', () => {
     await expect(client.submitReview(submitInput)).rejects.toThrow(expectedError);
     expect(requestsTo(EDIT_URL, 'POST')).toHaveLength(1);
     expect(store.save).not.toHaveBeenCalled();
+  });
+
+  it('accepts an empty Flight Map ($Q) for errors on save and rejects a non-empty one', async () => {
+    const emptyMapBody =
+      '0:{"a":"$@1"}\n2:[]\n1:{"errors":"$Q2","sessionsToRestore":[],"data":{"shelving":{"legacyId":987}}}\n';
+    const { client: okClient, store: okStore } = await answerPost(() =>
+      response(EDIT_URL, emptyMapBody),
+    );
+    await expect(okClient.submitReview(submitInput)).resolves.toBeUndefined();
+    expect(okStore.save).toHaveBeenCalledOnce();
+
+    const nonEmptyMapBody = `0:{"a":"$@1"}\n2:[["${KCA_BOOK_ID}","Something went wrong."]]\n1:{"errors":"$Q2","sessionsToRestore":[],"data":null}\n`;
+    const { client: rejectedClient } = await answerPost(() => response(EDIT_URL, nonEmptyMapBody));
+    const error = await rejectedClient.submitReview(submitInput).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(GoodreadsError);
+    expect(error).not.toBeInstanceOf(WriteOutcomeUnknownError);
   });
 
   it('reports a rejection without leaking the review or private notes', async () => {

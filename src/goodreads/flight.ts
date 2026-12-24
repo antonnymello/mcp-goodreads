@@ -16,7 +16,7 @@ const PUSH_PATTERN = /self\.__next_f\.push\(\[\s*([13])\s*,\s*("[^"\\]*(?:\\.[^"
 const ROW_ID_PATTERN = /^[0-9a-f]*$/;
 const LENGTH_PREFIX_PATTERN = /^([TAOoUSsLlGgMmVb])([0-9a-f]+),/;
 const LENGTH_PREFIX_MAXIMUM_BYTES = 20;
-const REFERENCE_PATTERN = /^\$[L@]?([0-9a-f]+)((?::[^:]*)*)$/;
+const REFERENCE_PATTERN = /^\$[L@QW]?([0-9a-f]+)((?::[^:]*)*)$/;
 const ELEMENT_FIELD_INDEXES: ReadonlyMap<string, number> = new Map([
   ['type', 1],
   ['key', 2],

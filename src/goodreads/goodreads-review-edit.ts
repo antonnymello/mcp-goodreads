@@ -255,6 +255,10 @@ export const assertEditStateMatchesLibrary = (state: ReviewEditState, libraryBoo
   if (hasLostNotes || hasLostSessions || hasLostReview) throw new UnexpectedPageError();
 };
 
+const hasStartDate = ({ startedDate }: ReadingSession): boolean =>
+  startedDate !== null &&
+  [startedDate.year, startedDate.month, startedDate.day].some((part) => part !== null);
+
 const hasEndDate = ({ endedDate }: ReadingSession): boolean =>
   endedDate !== null &&
   [endedDate.year, endedDate.month, endedDate.day].some((part) => part !== null);
@@ -280,13 +284,20 @@ export const buildNextReadingSessions = (
   };
   if (finishedOn === undefined) return unchanged;
 
-  const finishSession = (target: ReadingSession): NextReadingSessions => ({
-    outcome: 'ready',
-    hasChanged: true,
-    readingSessions: initialReadingSessions.map((session) =>
-      session === target ? { ...session, state: COMPLETED_STATE, endedDate: finishedOn } : session,
-    ),
-  });
+  const finishSession = (target: ReadingSession): NextReadingSessions => {
+    if (hasStartDate(target) && dateSortKey(finishedOn) < dateSortKey(target.startedDate)) {
+      throw new GoodreadsError('finished_on cannot be earlier than the reading start date.');
+    }
+    return {
+      outcome: 'ready',
+      hasChanged: true,
+      readingSessions: initialReadingSessions.map((session) =>
+        session === target
+          ? { ...session, state: COMPLETED_STATE, endedDate: finishedOn }
+          : session,
+      ),
+    };
+  };
 
   const bookSessions = initialReadingSessions.filter(({ bookId }) => bookId === kcaBookId);
   const openSession = bookSessions.filter((session) => !hasEndDate(session)).at(-1);
