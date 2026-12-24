@@ -6,7 +6,7 @@ export type BackgroundTask<Result> = {
   isRunning: () => boolean;
   hasUndeliveredFailure: () => boolean;
   /** Starts the work, or joins the current one, and delivers its outcome exactly once. */
-  waitForOutcome: () => Promise<Result | typeof STILL_RUNNING>;
+  waitForOutcome: (limitMs?: number) => Promise<Result | typeof STILL_RUNNING>;
   discardOutcome: () => void;
 };
 
@@ -51,14 +51,14 @@ export const createBackgroundTask = <Result>(
     discardOutcome: () => {
       if (current?.state !== 'running') current = null;
     },
-    waitForOutcome: async () => {
+    waitForOutcome: async (limitMs = waitLimitMs) => {
       current ??= start();
       const task = current;
       const deliver = () => {
         if (current === task) current = null;
       };
       try {
-        const result = await waitAtMost(task.outcome, waitLimitMs);
+        const result = await waitAtMost(task.outcome, limitMs);
         if (result !== STILL_RUNNING) deliver();
         return result;
       } catch (error) {

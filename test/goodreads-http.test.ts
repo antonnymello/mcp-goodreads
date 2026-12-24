@@ -11,6 +11,7 @@ import {
   UnexpectedPageError,
   UnreachableError,
   VerificationRequiredError,
+  WriteOutcomeUnknownError,
 } from '../src/goodreads/errors.js';
 import {
   addBookToWantToRead,
@@ -19,6 +20,7 @@ import {
   type HttpClient,
   type HttpResponseLike,
   libraryUrl,
+  moveBookToShelf,
   openHttpLibraryReader,
   signInWithCredentials,
 } from '../src/goodreads/goodreads-http.js';
@@ -1057,6 +1059,7 @@ describe('addBookToWantToRead', () => {
     for (const postResponse of [
       createResponse({ status: 401, url: ADD_TO_SHELF_URL }),
       createResponse({ url: 'https://www.goodreads.com/user/sign_in' }),
+      createResponse({ status: 302, url: ADD_TO_SHELF_URL, location: '/user/sign_in' }),
     ]) {
       const { store } = createMemoryCookieStore(cookieJar);
       await expect(
@@ -1125,8 +1128,8 @@ describe('addBookToWantToRead', () => {
     expect(rejectedStore.save).not.toHaveBeenCalled();
   });
 
-  it.each([202, 403])(
-    'throws AccessBlockedError on HTTP %i from GET or POST without retrying POST',
+  it.each([202, 403, 429, 500, 503])(
+    'blocks on HTTP %i from GET and reports an unknown outcome from POST without retrying',
     async (status) => {
       const cookieJar = await createSignedInCookieJar();
 
@@ -1152,7 +1155,7 @@ describe('addBookToWantToRead', () => {
           cookieStore: postStore,
           createClient: () => ({ fetch: fetchMock }),
         }),
-      ).rejects.toThrow(AccessBlockedError);
+      ).rejects.toThrow(WriteOutcomeUnknownError);
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(postStore.save).not.toHaveBeenCalled();
     },
@@ -1180,7 +1183,7 @@ describe('addBookToWantToRead', () => {
     [302, 'http://www.goodreads.com/shelf/add_to_shelf'],
     [307, 'https://www.goodreads.com/shelf/add_to_shelf'],
   ])(
-    'throws UnexpectedPageError on unsafe POST redirect (%i -> %s) without saving cookies',
+    'reports an unknown outcome on unexpected POST redirect (%i -> %s) without saving cookies',
     async (status, location) => {
       const cookieJar = await createSignedInCookieJar();
       const { store } = createMemoryCookieStore(cookieJar);
@@ -1195,7 +1198,7 @@ describe('addBookToWantToRead', () => {
           cookieStore: store,
           createClient: () => ({ fetch: fetchMock }),
         }),
-      ).rejects.toThrow(UnexpectedPageError);
+      ).rejects.toThrow(WriteOutcomeUnknownError);
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(store.save).not.toHaveBeenCalled();
     },
@@ -1234,5 +1237,51 @@ describe('addBookToWantToRead', () => {
     ).rejects.toThrow(AccessBlockedError);
 
     expect(store.save).not.toHaveBeenCalled();
+  });
+
+  it.each(['currently-reading', 'read'] as const)('moves a book to %s', async (shelf) => {
+    const { store } = createMemoryCookieStore(await createSignedInCookieJar());
+    const fetchMock = vi.fn<HttpClient['fetch']>(async (url) =>
+      createResponse({ url, body: url === TO_READ_SHELF_URL ? TO_READ_META_CSRF_HTML : '{}' }),
+    );
+
+    await moveBookToShelf('0456', shelf, {
+      cookieStore: store,
+      createClient: () => ({ fetch: fetchMock }),
+    });
+
+    const sentParams = new URLSearchParams(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(sentParams.get('book_id')).toBe('456');
+    expect(sentParams.get('name')).toBe(shelf);
+  });
+
+  it('reports an unknown outcome when the POST or its body fails, without leaking the token', async () => {
+    const failures: HttpClient['fetch'][] = [
+      async () => {
+        throw new Error('timeout meta-csrf-123');
+      },
+      async (url) => ({
+        ...createResponse({ url }),
+        text: async () => {
+          throw new Error('reset meta-csrf-123');
+        },
+      }),
+    ];
+    for (const failure of failures) {
+      const { store } = createMemoryCookieStore(await createSignedInCookieJar());
+      const error = await moveBookToShelf('456', 'read', {
+        cookieStore: store,
+        createClient: () => ({
+          fetch: async (url, init) =>
+            url === TO_READ_SHELF_URL
+              ? createResponse({ url, body: TO_READ_META_CSRF_HTML })
+              : failure(url, init),
+        }),
+      }).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(WriteOutcomeUnknownError);
+      expect(String(error)).not.toContain('meta-csrf-123');
+      expect(store.save).not.toHaveBeenCalled();
+    }
   });
 });

@@ -86,3 +86,11 @@ export class TemporarilyUnavailableError extends GoodreadsError {
     this.retryAfterSeconds = retryAfterSeconds;
   }
 }
+
+export class WriteOutcomeUnknownError extends GoodreadsError {
+  constructor() {
+    super(
+      'Goodreads did not confirm the change, and it may already have been applied. Do not repeat the operation automatically: check the library on Goodreads before trying again.',
+    );
+  }
+}

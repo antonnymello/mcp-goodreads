@@ -2,18 +2,18 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.antonnymello/mcp-goodreads",
   "title": "Goodreads MCP",
-  "description": "Chat with AI about your Goodreads library, public books and reviews, and add to Want to Read.",
+  "description": "Chat with AI about your Goodreads library, update reading status, publish reviews and remove books.",
   "repository": {
     "url": "https://github.com/antonnymello/mcp-goodreads",
     "source": "github",
     "id": "1509536626"
   },
-  "version": "0.3.1",
+  "version": "0.4.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "mcp-goodreads",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "transport": {
         "type": "stdio"
       },
