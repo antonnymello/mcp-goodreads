@@ -1,4 +1,3 @@
-import { Impit, type ImpitOptions, type RequestInit } from 'impit';
 import { CookieJar } from 'tough-cookie';
 import { normalizeBookId } from '../domain/book.js';
 import type { ReadingStatusShelf } from '../domain/reading-status.js';
@@ -24,16 +23,23 @@ import {
   type HtmlNode,
   parseHtml,
 } from './html.js';
+import type {
+  HttpClient,
+  HttpClientFactory,
+  HttpRequestInit,
+  HttpResponseLike,
+} from './http-client.js';
 import { type RetryPolicy, retryAfterSecondsFromResponse, withRetry } from './http-resilience.js';
+import { createImpitClient } from './impit-http-client.js';
 import type { LibraryPageReader } from './library-loader.js';
+
+export type { HttpClient, HttpResponseLike } from './http-client.js';
+export { createImpitClient } from './impit-http-client.js';
 
 export const BOOKS_PER_PAGE = 100;
 export const GOODREADS_URL = 'https://www.goodreads.com';
 export const SIGNED_IN_SELECTOR = 'a[href*="/review/list/"][href*="nav_mybooks"]';
 
-// Pinned so the user agent stays equal to DEFAULT_USER_AGENT in aws-waf.ts.
-const IMPIT_BROWSER = 'chrome157';
-const REQUEST_TIMEOUT_MS = 30_000;
 const MAXIMUM_REDIRECTS = 10;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const PRESERVE_BODY_REDIRECT_STATUSES = new Set([307, 308]);
@@ -64,20 +70,6 @@ const LIBRARY_RETRY_POLICY: RetryPolicy = {
   maxRetryAfterMs: 30_000,
 };
 
-export type HttpResponseLike = {
-  status: number;
-  ok: boolean;
-  url: string;
-  headers?: { get: (name: string) => string | null };
-  text: () => Promise<string>;
-};
-
-export type HttpClient = {
-  fetch: (url: string, init?: RequestInit) => Promise<HttpResponseLike>;
-};
-
-export type HttpClientFactory = (cookieJar: CookieJar) => HttpClient;
-
 type FetchedPage = {
   response: HttpResponseLike;
   html: string;
@@ -96,18 +88,6 @@ export const libraryUrl = (pageNumber: number): string => {
   return `${GOODREADS_URL}/review/list?${parameters}`;
 };
 
-export const buildImpitOptions = (cookieJar: CookieJar): ImpitOptions => ({
-  browser: IMPIT_BROWSER,
-  http3: true,
-  ignoreTlsErrors: false,
-  cookieJar,
-  followRedirects: false,
-  timeout: REQUEST_TIMEOUT_MS,
-});
-
-export const createImpitClient: HttpClientFactory = (cookieJar) =>
-  new Impit(buildImpitOptions(cookieJar));
-
 const pathnameOf = (url: string): string => {
   try {
     return new URL(url).pathname;
@@ -124,7 +104,7 @@ export const isSignInPage = (html: string): boolean =>
 const performFetch = async (
   client: HttpClient,
   url: string,
-  init?: RequestInit,
+  init?: HttpRequestInit,
 ): Promise<HttpResponseLike> => {
   try {
     return await client.fetch(url, init);
@@ -134,16 +114,11 @@ const performFetch = async (
 };
 
 const getHeaderValue = (
-  headers: RequestInit['headers'],
+  headers: HttpRequestInit['headers'],
   targetName: string,
 ): string | undefined => {
   if (headers === undefined) return undefined;
   const lowerTarget = targetName.toLowerCase();
-  if (headers instanceof Headers) return headers.get(targetName) ?? undefined;
-  if (Array.isArray(headers)) {
-    const match = headers.find(([name]) => name.toLowerCase() === lowerTarget);
-    return match?.[1];
-  }
   const entry = Object.entries(headers).find(([name]) => name.toLowerCase() === lowerTarget);
   return entry?.[1];
 };
@@ -152,7 +127,7 @@ const getHeaderValue = (
 export const fetchWithTrustedRedirects = async (
   client: HttpClient,
   initialUrl: string,
-  initialInit?: RequestInit,
+  initialInit?: HttpRequestInit,
 ): Promise<HttpResponseLike> => {
   let currentUrl = initialUrl;
   let currentInit = initialInit;
@@ -239,7 +214,7 @@ const fetchWithWafRecovery = async (
   client: HttpClient,
   cookieJar: CookieJar,
   url: string,
-  init?: RequestInit,
+  init?: HttpRequestInit,
 ): Promise<HttpResponseLike> => {
   const response = await fetchWithTrustedRedirects(client, url, init);
   if (response.status !== 202) return response;
@@ -265,7 +240,7 @@ const fetchOkPage = async (
   client: HttpClient,
   cookieJar: CookieJar,
   url: string,
-  init?: RequestInit,
+  init?: HttpRequestInit,
 ): Promise<FetchedPage> => {
   const response = await fetchWithWafRecovery(client, cookieJar, url, init);
   if (response.status === 202 || !response.ok) {
@@ -411,7 +386,7 @@ const isSignInRedirect = (response: HttpResponseLike, requestUrl: string): boole
 export const sendWriteOnce = async (
   client: HttpClient,
   url: string,
-  init: RequestInit,
+  init: HttpRequestInit,
 ): Promise<HttpResponseLike> => {
   const response = await client.fetch(url, init).catch(() => {
     throw new WriteOutcomeUnknownError();

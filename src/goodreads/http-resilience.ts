@@ -1,5 +1,4 @@
-import type { RequestInit } from 'impit';
-import type { HttpClient, HttpResponseLike } from './goodreads-http.js';
+import type { HttpClient, HttpRequestInit, HttpResponseLike } from './http-client.js';
 
 const RETRYABLE_STATUSES = new Set([429, 503]);
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -81,11 +80,11 @@ const defaultSleep = (milliseconds: number, signal?: AbortSignal): Promise<void>
 };
 
 const resolveRequestInit = (
-  init: RequestInit | undefined,
+  init: HttpRequestInit | undefined,
   policy: RetryPolicy,
   effectiveDeadlineAt: number | undefined,
   now: () => number,
-): RequestInit | undefined => {
+): HttpRequestInit | undefined => {
   if (effectiveDeadlineAt === undefined) {
     if (policy.requestTimeoutMs !== undefined && init?.timeout === undefined) {
       return { ...init, timeout: policy.requestTimeoutMs };

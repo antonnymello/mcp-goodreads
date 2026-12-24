@@ -1,4 +1,3 @@
-import type { RequestInit } from 'impit';
 import { CookieJar } from 'tough-cookie';
 import { describe, expect, it, vi } from 'vitest';
 import type { CookieStore } from '../src/goodreads/cookie-store.js';
@@ -15,15 +14,17 @@ import {
 } from '../src/goodreads/errors.js';
 import {
   addBookToWantToRead,
-  buildImpitOptions,
   GOODREADS_URL,
-  type HttpClient,
-  type HttpResponseLike,
   libraryUrl,
   moveBookToShelf,
   openHttpLibraryReader,
   signInWithCredentials,
 } from '../src/goodreads/goodreads-http.js';
+import type {
+  HttpClient,
+  HttpRequestInit,
+  HttpResponseLike,
+} from '../src/goodreads/http-client.js';
 
 type MockResponseInput = {
   status?: number;
@@ -135,22 +136,6 @@ const WAF_CHALLENGE_SCRIPT = `
     'networkBandwidthSizes': function() { return '1024,10240,102400,1048576'; }
   };
 `;
-
-describe('buildImpitOptions', () => {
-  it('enables Chrome impersonation, HTTP/3, strict TLS and manual redirect validation', () => {
-    const cookieJar = new CookieJar();
-    const options = buildImpitOptions(cookieJar);
-
-    expect(options).toMatchObject({
-      browser: 'chrome157',
-      http3: true,
-      ignoreTlsErrors: false,
-      followRedirects: false,
-      cookieJar,
-    });
-    expect(options.headers).toBeUndefined();
-  });
-});
 
 describe('libraryUrl', () => {
   it('builds the expected Goodreads library table URL for a given page', () => {
@@ -461,7 +446,7 @@ describe('signInWithCredentials', () => {
 
   it('completes the full email sign-in flow and saves the cookie jar', async () => {
     const { store, savedJars } = createMemoryCookieStore();
-    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    const requests: Array<{ url: string; init?: HttpRequestInit }> = [];
     const emailFormUrl =
       'https://www.goodreads.com/ap/signin?openid.assoc_handle=amzn_goodreads_web_na&openid.mode=checkid_setup';
 
@@ -797,7 +782,7 @@ describe('signInWithCredentials', () => {
 
   it('follows a 302 redirect after POST as GET without body and refuses 307/308 POST redirects', async () => {
     const { store } = createMemoryCookieStore();
-    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    const requests: Array<{ url: string; init?: HttpRequestInit }> = [];
 
     const result = await signInWithCredentials(credentials, {
       cookieStore: store,
@@ -899,7 +884,7 @@ describe('addBookToWantToRead', () => {
   it('loads the to-read shelf CSRF token, posts to add_to_shelf and saves cookies', async () => {
     const cookieJar = await createSignedInCookieJar();
     const { store, savedJars } = createMemoryCookieStore(cookieJar);
-    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    const requests: Array<{ url: string; init?: HttpRequestInit }> = [];
 
     await addBookToWantToRead('456', {
       cookieStore: store,
@@ -948,7 +933,7 @@ describe('addBookToWantToRead', () => {
   it('falls back to the authenticity_token input in the add_to_shelf form', async () => {
     const cookieJar = await createSignedInCookieJar();
     const { store } = createMemoryCookieStore(cookieJar);
-    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    const requests: Array<{ url: string; init?: HttpRequestInit }> = [];
 
     await addBookToWantToRead('789', {
       cookieStore: store,

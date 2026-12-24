@@ -1,4 +1,3 @@
-import type { RequestInit } from 'impit';
 import { CookieJar } from 'tough-cookie';
 import { describe, expect, it, vi } from 'vitest';
 import type { CookieStore } from '../src/goodreads/cookie-store.js';
@@ -9,11 +8,7 @@ import {
   UnexpectedPageError,
   WriteOutcomeUnknownError,
 } from '../src/goodreads/errors.js';
-import {
-  GOODREADS_URL,
-  type HttpClient,
-  type HttpResponseLike,
-} from '../src/goodreads/goodreads-http.js';
+import { GOODREADS_URL } from '../src/goodreads/goodreads-http.js';
 import {
   assertEditStateMatchesLibrary,
   buildNextReadingSessions,
@@ -23,6 +18,11 @@ import {
   parseReviewEditPage,
   type ReviewEditState,
 } from '../src/goodreads/goodreads-review-edit.js';
+import type {
+  HttpClient,
+  HttpRequestInit,
+  HttpResponseLike,
+} from '../src/goodreads/http-client.js';
 import { buildBook } from './support/book.js';
 import { buildReadingSession, buildReviewEditState, KCA_BOOK_ID } from './support/review-edit.js';
 
@@ -355,7 +355,7 @@ const actionScript = (hash: string, actionName = 'submitReviewFormAction'): stri
 
 const SAVED_BODY = `0:{"a":"$@1","f":"","b":"build"}\n1:{"data":{"shelving":{"legacyId":987}},"errors":{}}\n`;
 
-const createHarness = async (handle: (url: string, init?: RequestInit) => HttpResponseLike) => {
+const createHarness = async (handle: (url: string, init?: HttpRequestInit) => HttpResponseLike) => {
   const cookieJar = new CookieJar();
   await cookieJar.setCookie(
     'session_id=invented; Domain=goodreads.com; Path=/; Secure',
@@ -391,7 +391,7 @@ const submitInput = {
 };
 
 describe('submitReview', () => {
-  const answerPost = (post: (init?: RequestInit) => HttpResponseLike) =>
+  const answerPost = (post: (init?: HttpRequestInit) => HttpResponseLike) =>
     createHarness((url, init) => {
       if (init?.method === 'POST') return post(init);
       return response(url, url === CHUNK_B ? actionScript(NEW_HASH) : 'nothing');

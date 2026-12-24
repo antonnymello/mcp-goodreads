@@ -1,4 +1,3 @@
-import type { RequestInit } from 'impit';
 import { CookieJar } from 'tough-cookie';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -8,11 +7,12 @@ import {
   UnreachableError,
 } from '../src/goodreads/errors.js';
 import { createGoodreadsCatalog } from '../src/goodreads/goodreads-catalog.js';
-import {
-  GOODREADS_URL,
-  type HttpClient,
-  type HttpResponseLike,
-} from '../src/goodreads/goodreads-http.js';
+import { GOODREADS_URL } from '../src/goodreads/goodreads-http.js';
+import type {
+  HttpClient,
+  HttpRequestInit,
+  HttpResponseLike,
+} from '../src/goodreads/http-client.js';
 
 type MockResponseInput = {
   status?: number;
@@ -129,7 +129,7 @@ describe('createGoodreadsCatalog', () => {
 
   describe('searchBooks', () => {
     it('requests the autocomplete endpoint with expected URL, headers, and limit', async () => {
-      const fetchCalls: Array<{ url: string; init?: RequestInit }> = [];
+      const fetchCalls: Array<{ url: string; init?: HttpRequestInit }> = [];
       const catalog = createGoodreadsCatalog({
         createClient: (): HttpClient => ({
           fetch: async (url, init) => {
