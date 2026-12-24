@@ -19,6 +19,7 @@ import {
   buildNextReadingSessions,
   createReviewActionClient,
   extractReviewActionHash,
+  extractServerActionHash,
   parseReviewEditPage,
   type ReviewEditState,
 } from '../src/goodreads/goodreads-review-edit.js';
@@ -83,9 +84,15 @@ const review = (overrides: Record<string, unknown> = {}) => ({
 describe('parseReviewEditPage', () => {
   it('reads the state of a book without a review and applies the form defaults', () => {
     expect(parseReviewEditPage(editPage(), '456')).toEqual({
-      state: buildReviewEditState(),
+      state: buildReviewEditState({ hasViewerShelving: false }),
       chunkUrls: [CHUNK_A],
     });
+  });
+
+  it('recognizes a shelved book even without a review', () => {
+    const html = editPage({ book: { viewerShelving: { review: null } } });
+
+    expect(parseReviewEditPage(html, '456').state).toEqual(buildReviewEditState());
   });
 
   it('resolves references into rows, elements and long text rows measured in bytes', () => {
@@ -140,6 +147,7 @@ describe('parseReviewEditPage', () => {
     ['another book', { book: { legacyId: 457 } }],
     ['an unexpected book id', { book: { id: 'book/1' } }],
     ['missing feature flags', { book: { featureFlags: undefined } }],
+    ['unresolved viewerShelving', { book: { viewerShelving: '$99' } }],
     ['missing viewerShelving', { book: { viewerShelving: undefined } }],
     ['missing private notes', { props: { initialPrivateNotes: undefined } }],
     ['unresolved private notes', { props: { initialPrivateNotes: '$99' } }],
@@ -318,6 +326,18 @@ describe('extractReviewActionHash', () => {
   });
 });
 
+describe('extractServerActionHash', () => {
+  const script = `a=(0,P.createServerReference)("${OLD_HASH}",P.c,void 0,P.f,"submitReviewFormAction"),b=(0,P.createServerReference)("${NEW_HASH}",P.c,void 0,P.f,"unshelveBookAction")`;
+
+  it.each([
+    ['submitReviewFormAction', OLD_HASH],
+    ['unshelveBookAction', NEW_HASH],
+    ['unshelveBook', null],
+  ])('finds the hash of %s only', (actionName, expectedHash) => {
+    expect(extractServerActionHash(script, actionName)).toBe(expectedHash);
+  });
+});
+
 const response = (
   url: string,
   body = '',
@@ -330,8 +350,8 @@ const response = (
   text: async () => body,
 });
 
-const actionScript = (hash: string): string =>
-  `(0,P.createServerReference)("${hash}",P.c,void 0,P.f,"submitReviewFormAction")`;
+const actionScript = (hash: string, actionName = 'submitReviewFormAction'): string =>
+  `(0,P.createServerReference)("${hash}",P.c,void 0,P.f,"${actionName}")`;
 
 const SAVED_BODY = `0:{"a":"$@1","f":"","b":"build"}\n1:{"data":{"shelving":{"legacyId":987}},"errors":{}}\n`;
 
@@ -524,6 +544,250 @@ describe('submitReview', () => {
     expect(error).toBeInstanceOf(GoodreadsError);
     expect(error).not.toBeInstanceOf(WriteOutcomeUnknownError);
     expect(String(error)).not.toMatch(/Secret|well spent/);
+  });
+});
+
+describe('unshelveBook', () => {
+  const unshelveInput = {
+    bookId: '456',
+    state: buildReviewEditState({
+      initialPrivateNotes: 'Secret',
+      existingReviewText: 'Fine.',
+    }),
+    chunkUrls: [CHUNK_A, CHUNK_B],
+  };
+  const REMOVED_BODY = '0:{"a":"$@1","f":"","b":"build"}\n1:{"success":true}\n';
+  const unshelveScript = (hash: string): string => actionScript(hash, 'unshelveBookAction');
+  const actionNotFound = (): HttpResponseLike =>
+    response(EDIT_URL, '', { status: 404, headers: { 'x-nextjs-action-not-found': '1' } });
+
+  const answerPost = (post: () => HttpResponseLike) =>
+    createHarness((url, init) => {
+      if (init?.method === 'POST') return post();
+      return response(url, url === CHUNK_B ? unshelveScript(NEW_HASH) : 'nothing');
+    });
+
+  it('sends only the book id with the discovered action and caches its hash', async () => {
+    const { client, store, requestsTo } = await answerPost(() => response(EDIT_URL, REMOVED_BODY));
+
+    await client.unshelveBook(unshelveInput);
+    await client.unshelveBook(unshelveInput);
+
+    const posts = requestsTo(EDIT_URL, 'POST');
+    expect(posts).toHaveLength(2);
+    expect(posts[0]?.[1]?.headers).toEqual({
+      accept: 'text/x-component',
+      'content-type': 'text/plain;charset=UTF-8',
+      'next-action': NEW_HASH,
+      origin: GOODREADS_URL,
+      referer: EDIT_URL,
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-dest': 'empty',
+    });
+    expect(posts[0]?.[1]?.body).toBe(JSON.stringify([KCA_BOOK_ID]));
+    expect(requestsTo(CHUNK_B, 'GET')).toHaveLength(1);
+    expect(requestsTo(EDIT_URL, 'GET')).toHaveLength(0);
+    expect(store.save).toHaveBeenCalledTimes(2);
+  });
+
+  it('caches each action separately', async () => {
+    const postedActions: (string | null)[] = [];
+    const { client, requestsTo } = await createHarness((url, init) => {
+      if (init?.method !== 'POST') {
+        return response(url, `${actionScript(OLD_HASH)};${unshelveScript(NEW_HASH)}`);
+      }
+      const action = new Headers(init.headers as Record<string, string>).get('next-action');
+      postedActions.push(action);
+      return response(url, action === NEW_HASH ? REMOVED_BODY : SAVED_BODY);
+    });
+
+    await client.submitReview(submitInput);
+    await client.unshelveBook(unshelveInput);
+    await client.submitReview(submitInput);
+    await client.unshelveBook(unshelveInput);
+
+    expect(postedActions).toEqual([OLD_HASH, NEW_HASH, OLD_HASH, NEW_HASH]);
+    expect(requestsTo(CHUNK_A, 'GET')).toHaveLength(2);
+  });
+
+  it.each([
+    [
+      'extra rows around the result',
+      '4:I["module",[],"default"]\n:HL["/style.css","style"]\n0:{"a":"$@1","f":[["$","div",null,{"children":"$L4"}]]}\n5:{"success":false}\n1:{"success":true}\n6:["$","p",null,{}]\n',
+    ],
+    ['text rows with line breaks', '7:T4,a\n:b0:{"a":"$@1"}\n1:{"success":true}\n'],
+    ['an inline result', '0:{"a":{"success":true}}\n'],
+    ['a referenced success flag', '0:{"a":"$@1"}\n1:{"success":"$2"}\n2:true\n'],
+    ['a stream without the root result', '0:{"f":""}\n1:{"success":true}\n'],
+  ])('accepts %s', async (_label, body) => {
+    const { client, store } = await answerPost(() => response(EDIT_URL, body));
+
+    await expect(client.unshelveBook(unshelveInput)).resolves.toBeUndefined();
+    expect(store.save).toHaveBeenCalledOnce();
+  });
+
+  it('reports a rejection without leaking what Goodreads answered', async () => {
+    const { client, store, requestsTo } = await answerPost(() =>
+      response(EDIT_URL, '0:{"a":"$@1"}\n1:{"success":false,"error":"Secret Fine."}\n'),
+    );
+
+    const error = await client.unshelveBook(unshelveInput).catch((caught: unknown) => caught);
+
+    expect(error).toEqual(
+      new GoodreadsError(
+        'Goodreads rejected removing this book from your library. Check the book on Goodreads before trying again.',
+      ),
+    );
+    expect(error).not.toBeInstanceOf(WriteOutcomeUnknownError);
+    expect(requestsTo(EDIT_URL, 'POST')).toHaveLength(1);
+    expect(store.save).not.toHaveBeenCalled();
+  });
+
+  it.each([{ noNewRatings: true }, { noNewTextReviews: true }])(
+    'makes no request when the book is protected by %o',
+    async (flags) => {
+      const { client, requestsTo } = await answerPost(() => response(EDIT_URL, REMOVED_BODY));
+      const { featureFlags } = unshelveInput.state;
+      const state = { ...unshelveInput.state, featureFlags: { ...featureFlags, ...flags } };
+
+      await expect(client.unshelveBook({ ...unshelveInput, state })).rejects.toThrow(
+        'Goodreads temporarily restricted removing this book.',
+      );
+      expect(requestsTo(CHUNK_A, 'GET')).toHaveLength(0);
+      expect(requestsTo(EDIT_URL, 'POST')).toHaveLength(0);
+    },
+  );
+
+  it('fails before writing when no chunk has the action', async () => {
+    const { client, requestsTo } = await createHarness((url) =>
+      response(url, actionScript(OLD_HASH)),
+    );
+
+    await expect(client.unshelveBook(unshelveInput)).rejects.toThrow(UnexpectedPageError);
+    expect(requestsTo(EDIT_URL, 'POST')).toHaveLength(0);
+  });
+
+  it('reads the page again and resends once when Next.js does not know the action', async () => {
+    const { client, store, requestsTo } = await createHarness((url, init) => {
+      if (init?.method === 'POST') {
+        const action = new Headers(init.headers as Record<string, string>).get('next-action');
+        return action === NEW_HASH ? response(url, REMOVED_BODY) : actionNotFound();
+      }
+      if (url === EDIT_URL) return response(url, editPage({ chunks: [CHUNK_B] }));
+      return response(url, unshelveScript(url === CHUNK_B ? NEW_HASH : OLD_HASH));
+    });
+
+    await client.unshelveBook({ ...unshelveInput, chunkUrls: [CHUNK_A] });
+
+    expect(requestsTo(EDIT_URL, 'POST')).toHaveLength(2);
+    expect(requestsTo(EDIT_URL, 'GET')).toHaveLength(1);
+    expect(store.save).toHaveBeenCalledOnce();
+  });
+
+  it('gives up after the second unknown action', async () => {
+    const { client, store, requestsTo } = await createHarness((url, init) => {
+      if (init?.method === 'POST') return actionNotFound();
+      return response(url, url === EDIT_URL ? editPage() : unshelveScript(OLD_HASH));
+    });
+
+    await expect(client.unshelveBook(unshelveInput)).rejects.toThrow(UnexpectedPageError);
+    expect(requestsTo(EDIT_URL, 'POST')).toHaveLength(2);
+    expect(requestsTo(EDIT_URL, 'GET')).toHaveLength(1);
+    expect(store.save).not.toHaveBeenCalled();
+  });
+
+  it('does not resend when the page read again shows the book is now protected', async () => {
+    const featureFlags = { noReviews: false, noNewRatings: true, noNewTextReviews: false };
+    const { client, requestsTo } = await createHarness((url, init) => {
+      if (init?.method === 'POST') return actionNotFound();
+      return response(
+        url,
+        url === EDIT_URL ? editPage({ book: { featureFlags } }) : unshelveScript(OLD_HASH),
+      );
+    });
+
+    await expect(client.unshelveBook(unshelveInput)).rejects.toThrow('temporarily restricted');
+    expect(requestsTo(EDIT_URL, 'POST')).toHaveLength(1);
+  });
+
+  it.each<[string, () => HttpResponseLike, new (...parameters: never[]) => Error]>([
+    ['HTTP 401', () => response(EDIT_URL, '', { status: 401 }), NotSignedInError],
+    [
+      'a sign-in redirect',
+      () => response(EDIT_URL, '', { status: 303, headers: { location: '/user/sign_in' } }),
+      NotSignedInError,
+    ],
+    [
+      'another redirect',
+      () => response(EDIT_URL, '', { status: 303, headers: { location: '/' } }),
+      WriteOutcomeUnknownError,
+    ],
+    ['HTTP 202', () => response(EDIT_URL, '', { status: 202 }), WriteOutcomeUnknownError],
+    ['HTTP 429', () => response(EDIT_URL, '', { status: 429 }), WriteOutcomeUnknownError],
+    ['HTTP 500', () => response(EDIT_URL, '', { status: 500 }), WriteOutcomeUnknownError],
+    ['an empty body', () => response(EDIT_URL), WriteOutcomeUnknownError],
+    [
+      'a server error row',
+      () => response(EDIT_URL, '0:{"a":"$@1"}\n1:E{"digest":"1"}\n'),
+      WriteOutcomeUnknownError,
+    ],
+    [
+      'an unresolved result, ignoring other rows',
+      () => response(EDIT_URL, '0:{"a":"$@9"}\n1:{"success":true}\n'),
+      WriteOutcomeUnknownError,
+    ],
+    [
+      'an unresolved success flag',
+      () => response(EDIT_URL, '0:{"a":{"success":"$9"}}\n'),
+      WriteOutcomeUnknownError,
+    ],
+    [
+      'a success flag that is not a boolean',
+      () => response(EDIT_URL, '0:{"a":{"success":"true"}}\n'),
+      WriteOutcomeUnknownError,
+    ],
+    [
+      'contradictory rows',
+      () => response(EDIT_URL, '1:{"success":true}\n2:{"success":false}\n'),
+      WriteOutcomeUnknownError,
+    ],
+    [
+      'a sign-in page',
+      () => response(EDIT_URL, '<a href="/ap/signin">Sign in</a>'),
+      NotSignedInError,
+    ],
+    [
+      'a WAF page',
+      () => response(EDIT_URL, '<script src="https://x.awswaf.com/challenge.js"></script>'),
+      AccessBlockedError,
+    ],
+    [
+      'a timeout',
+      () => {
+        throw new Error('timeout Secret');
+      },
+      WriteOutcomeUnknownError,
+    ],
+    [
+      'a connection lost while reading the answer',
+      () => ({
+        ...response(EDIT_URL),
+        text: async () => {
+          throw new Error('reset Secret');
+        },
+      }),
+      WriteOutcomeUnknownError,
+    ],
+  ])('does not resend, save cookies or leak data on %s', async (_label, post, expectedError) => {
+    const { client, store, requestsTo } = await answerPost(post);
+
+    const error = await client.unshelveBook(unshelveInput).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(expectedError);
+    expect(String(error)).not.toMatch(/Secret|Fine\./);
+    expect(requestsTo(EDIT_URL, 'POST')).toHaveLength(1);
+    expect(store.save).not.toHaveBeenCalled();
   });
 });
 

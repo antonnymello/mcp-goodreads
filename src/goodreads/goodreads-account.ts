@@ -8,7 +8,9 @@ import {
 } from '../domain/book.js';
 import {
   type CalendarDate,
+  evaluateLibraryRemoval,
   evaluateReadingStatusTransition,
+  type LibraryRemovalInput,
   type ReadingStatusRefusal,
   type ReadingStatusShelf,
   type TargetReadingStatus,
@@ -26,6 +28,7 @@ import {
   type PublishReviewHttpInput,
   type ReviewEditPage,
   type ReviewEditState,
+  type UnshelveBookHttpInput,
 } from './goodreads-review-edit.js';
 
 export type LoginMethod = 'auto' | 'credentials' | 'browser';
@@ -107,6 +110,21 @@ export type PublishReviewResult =
     }
   | { status: 'loading'; loadedBooks: number };
 
+export type RemoveFromLibraryResult =
+  | { status: 'removed'; bookId: string; title: string; previousShelves: string[] }
+  | { status: 'not_in_library'; bookId: string }
+  | {
+      status: 'refused';
+      bookId: string;
+      reason: 'requires_data_loss_confirmation' | 'incomplete_library';
+      message: string;
+      title?: string;
+      shelves?: string[];
+      dataAtRisk?: string[];
+    }
+  | { status: 'unconfirmed'; bookId: string; title: string; message: string }
+  | { status: 'loading'; loadedBooks: number };
+
 export type AccountDependencies = {
   signIn: (method: LoginMethod) => Promise<boolean>;
   deleteSession: () => Promise<void>;
@@ -115,6 +133,7 @@ export type AccountDependencies = {
   readReviewEditState: (bookId: string) => Promise<ReviewEditPage>;
   submitReview: (input: PublishReviewHttpInput) => Promise<void>;
   rateBook: (kcaBookId: string, rating: number) => Promise<void>;
+  unshelveBook: (input: UnshelveBookHttpInput) => Promise<void>;
   now: () => number;
   waitLimitMs: number;
   cacheLifetimeMs: number;
@@ -132,10 +151,17 @@ export type GoodreadsAccount = {
     status: TargetReadingStatus,
   ) => Promise<UpdateReadingStatusResult>;
   publishReview: (input: PublishReviewInput) => Promise<PublishReviewResult>;
+  removeFromLibrary: (
+    bookId: string,
+    options?: { confirmDataLoss?: boolean },
+  ) => Promise<RemoveFromLibraryResult>;
 };
 
 const UNCONFIRMED_MESSAGE =
   'Goodreads accepted the change, but the library does not show it yet. Do not repeat the operation: read the library again with refresh to check it.';
+
+const UNCONFIRMED_REMOVAL_MESSAGE =
+  'Goodreads accepted the removal, but the library could not confirm it yet. Do not repeat the operation: check the book on Goodreads or read the library again with refresh.';
 
 const comparableText = (text: string | null): string =>
   (text ?? '').replaceAll('\r\n', '\n').trim();
@@ -207,6 +233,23 @@ const isReviewConfirmed = (book: Book, { rating, finishedOn }: PublishReviewInpu
   (rating === undefined || book.myRating === rating) &&
   (finishedOn === undefined || book.readDates.includes(toIsoDate(finishedOn)));
 
+/** Either source may miss data the other one has, so anything found in one of them counts as at risk. */
+const describeRemoval = (book: Book, state: ReviewEditState): LibraryRemovalInput => {
+  const { title, shelves, myRating, review, privateNotes, startedDates, readDates } = book;
+  const { initialShelfName, existingRating, existingReviewText } = state;
+  const hasText = (text: string | null): boolean => comparableText(text) !== '';
+  const rscShelf = initialShelfName === null ? '' : initialShelfName.trim();
+  return {
+    title,
+    shelves: [...new Set([...shelves, ...(rscShelf === '' ? [] : [rscShelf])])],
+    rating: myRating ?? existingRating,
+    hasReview: hasText(review) || hasText(existingReviewText),
+    hasDates:
+      startedDates.length > 0 || readDates.length > 0 || state.initialReadingSessions.length > 0,
+    hasPrivateNotes: hasText(privateNotes) || hasText(state.initialPrivateNotes),
+  };
+};
+
 const describeRatingFailure = (
   error: unknown,
 ): Pick<Extract<PublishReviewResult, { status: 'partial' }>, 'rating' | 'message'> => {
@@ -228,6 +271,7 @@ export const createGoodreadsAccount = (dependencies: AccountDependencies): Goodr
     readReviewEditState,
     submitReview,
     rateBook,
+    unshelveBook,
     now,
     waitLimitMs,
     cacheLifetimeMs,
@@ -319,22 +363,32 @@ export const createGoodreadsAccount = (dependencies: AccountDependencies): Goodr
     }
   };
 
-  const reloadConfirmedBook = async (
+  const reloadConfirmedLibrary = async (
     startedAt: number,
-    bookId: string,
-    isConfirmed: (book: Book) => boolean,
-  ): Promise<Book | null> => {
+    isConfirmed: (library: Library) => boolean,
+  ): Promise<Library | null> => {
     try {
       libraryTask.discardOutcome();
       const library = await libraryTask.waitForOutcome(remainingWaitMs(startedAt));
       if (library === STILL_RUNNING) return null;
-      const book = findBookById(library, bookId);
-      if (book !== null && isConfirmed(book)) return book;
+      if (isConfirmed(library)) return library;
       cachedLibrary = null;
       return null;
     } catch {
       return null;
     }
+  };
+
+  const reloadConfirmedBook = async (
+    startedAt: number,
+    bookId: string,
+    isConfirmed: (book: Book) => boolean,
+  ): Promise<Book | null> => {
+    const library = await reloadConfirmedLibrary(startedAt, (reloaded) => {
+      const book = findBookById(reloaded, bookId);
+      return book !== null && isConfirmed(book);
+    });
+    return library === null ? null : findBookById(library, bookId);
   };
 
   // Each operation checks the others and starts without awaiting in between, or parallel calls would overlap.
@@ -508,6 +562,48 @@ export const createGoodreadsAccount = (dependencies: AccountDependencies): Goodr
         }
         const { myRating, readDates } = book;
         return { status: 'published', bookId, title, hasSpoilers, rating: myRating, readDates };
+      });
+    },
+
+    removeFromLibrary: async (rawBookId, { confirmDataLoss = false } = {}) => {
+      const bookId = normalizeBookId(rawBookId);
+      const startedAt = now();
+      return runExclusiveWrite<RemoveFromLibraryResult>(startedAt, async (library) => {
+        const existingBook = findBookById(library, bookId);
+        if (existingBook === null) {
+          if (canProveAbsence(library)) return { status: 'not_in_library', bookId };
+          return {
+            status: 'refused',
+            bookId,
+            reason: 'incomplete_library',
+            message:
+              'Could not find this book, and the library could not be fully verified. Nothing was removed: check the book on Goodreads.',
+          };
+        }
+
+        const { state, chunkUrls } = await readReviewEditState(bookId);
+        if (!state.hasViewerShelving) {
+          cachedLibrary = null;
+          return { status: 'not_in_library', bookId };
+        }
+
+        const removal = describeRemoval(existingBook, state);
+        const { title, shelves } = removal;
+        const decision = evaluateLibraryRemoval(removal, confirmDataLoss);
+        if (decision.outcome === 'refused') {
+          const { reason, message, dataAtRisk } = decision;
+          return { status: 'refused', bookId, reason, message, title, shelves, dataAtRisk };
+        }
+
+        await sendWrite(() => unshelveBook({ bookId, state, chunkUrls }));
+        const reloadedLibrary = await reloadConfirmedLibrary(
+          startedAt,
+          (reloaded) => canProveAbsence(reloaded) && findBookById(reloaded, bookId) === null,
+        );
+        if (reloadedLibrary === null) {
+          return { status: 'unconfirmed', bookId, title, message: UNCONFIRMED_REMOVAL_MESSAGE };
+        }
+        return { status: 'removed', bookId, title, previousShelves: shelves };
       });
     },
   };

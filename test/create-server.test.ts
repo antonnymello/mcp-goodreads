@@ -134,6 +134,15 @@ const connect = async (
           readDates: [],
         })),
     ),
+    removeFromLibrary: vi.fn<GoodreadsAccount['removeFromLibrary']>(
+      overrides.removeFromLibrary ??
+        (async (bookId) => ({
+          status: 'removed',
+          bookId,
+          title: 'The Paper Lighthouse',
+          previousShelves: ['to-read'],
+        })),
+    ),
   };
   const catalog = {
     searchBooks: vi.fn<GoodreadsCatalog['searchBooks']>(
@@ -181,6 +190,7 @@ describe('MCP server', () => {
       goodreads_add_to_want_to_read: false,
       goodreads_update_reading_status: false,
       goodreads_publish_review: false,
+      goodreads_remove_from_library: false,
     });
 
     const addTool = tools.find((tool) => tool.name === 'goodreads_add_to_want_to_read');
@@ -701,5 +711,105 @@ describe('MCP server', () => {
 
     expect(result.isError).toBe(true);
     expect(account.updateReadingStatus).not.toHaveBeenCalled();
+  });
+
+  it('describes goodreads_remove_from_library as a destructive tool with a strict schema', async () => {
+    const { client } = await connect();
+
+    const { tools } = await client.listTools();
+    const tool = tools.find(({ name }) => name === 'goodreads_remove_from_library');
+
+    expect(tools).toHaveLength(13);
+    expect(tool).toMatchObject({
+      title: 'Remove book from library',
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+      inputSchema: {
+        properties: {
+          book_id: { type: 'string' },
+          confirm_data_loss: { type: 'boolean', default: false },
+        },
+        additionalProperties: false,
+      },
+    });
+    expect(client.getInstructions()).toMatch(/Four tools.*goodreads_remove_from_library/);
+  });
+
+  it('removes a book without confirming data loss unless asked to', async () => {
+    const { account, call } = await connect();
+
+    const result = await call('goodreads_remove_from_library', { book_id: '456' });
+    await call('goodreads_remove_from_library', { book_id: '456', confirm_data_loss: true });
+
+    expect(account.removeFromLibrary.mock.calls).toEqual([
+      ['456', { confirmDataLoss: false }],
+      ['456', { confirmDataLoss: true }],
+    ]);
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toEqual({
+      status: 'removed',
+      bookId: '456',
+      title: 'The Paper Lighthouse',
+      previousShelves: ['to-read'],
+      url: 'https://www.goodreads.com/book/show/456',
+      message: 'Removed from your library.',
+    });
+  });
+
+  it.each<[Awaited<ReturnType<GoodreadsAccount['removeFromLibrary']>>, string]>([
+    [{ status: 'not_in_library', bookId: '456' }, 'not in your library'],
+    [
+      { status: 'unconfirmed', bookId: '456', title: 'The Paper Lighthouse', message: 'Check it.' },
+      'Check it.',
+    ],
+    [{ status: 'loading', loadedBooks: 18 }, 'Call goodreads_remove_from_library again shortly'],
+  ])('returns %o of goodreads_remove_from_library as data', async (outcome, message) => {
+    const { call } = await connect({ removeFromLibrary: async () => outcome });
+
+    const result = await call('goodreads_remove_from_library', { book_id: '456' });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      ...outcome,
+      message: expect.stringContaining(message),
+    });
+  });
+
+  it.each(['requires_data_loss_confirmation', 'incomplete_library'] as const)(
+    'returns the %s refusal of goodreads_remove_from_library as an error',
+    async (reason) => {
+      const { call } = await connect({
+        removeFromLibrary: async (bookId) => ({
+          status: 'refused',
+          bookId,
+          reason,
+          message: 'Would delete: review.',
+        }),
+      });
+
+      expect(await call('goodreads_remove_from_library', { book_id: '456' })).toMatchObject({
+        isError: true,
+        content: [{ text: 'Would delete: review.' }],
+      });
+    },
+  );
+
+  it.each([
+    {},
+    { book_id: 'abc' },
+    { book_id: 456 },
+    { book_id: '456', confirm_data_loss: 'true' },
+    { book_id: '456', extra: true },
+  ])('rejects invalid goodreads_remove_from_library arguments: %o', async (parameters) => {
+    const { account, call } = await connect();
+
+    const result = await call('goodreads_remove_from_library', parameters);
+
+    expect(result.isError).toBe(true);
+    expect(account.removeFromLibrary).not.toHaveBeenCalled();
   });
 });

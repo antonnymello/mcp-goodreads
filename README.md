@@ -2,7 +2,7 @@
 
 Talk with Claude, or another AI app, about the books you have read, are reading and want to read, using your own Goodreads library.
 
-Unofficial. Not affiliated with Goodreads or Amazon. Version 0.4 reads your library, searches the public catalog, and shows book details and community reviews. It can also add books to your _Want to Read_ (`to-read`) shelf, move them to `currently-reading` or `read`, and publish your reviews and ratings (with a spoiler flag and finish date), always with your confirmation in your AI app. Using it may go against Goodreads' terms of use, so read [Before you use it](#before-you-use-it).
+Unofficial. Not affiliated with Goodreads or Amazon. Version 0.4 reads your library, searches the public catalog, and shows book details and community reviews. It can also add books to your _Want to Read_ (`to-read`) shelf, move them to `currently-reading` or `read`, publish your reviews and ratings (with a spoiler flag and finish date), and remove books from your library (with a safeguard against losing your history by accident), always with your confirmation in your AI app. Using it may go against Goodreads' terms of use, so read [Before you use it](#before-you-use-it).
 
 ## What you can ask
 
@@ -15,6 +15,7 @@ Unofficial. Not affiliated with Goodreads or Amazon. Version 0.4 reads your libr
 - "Look up Project Hail Mary on Goodreads. How long is it and what is it about?"
 - "What do readers commonly criticize in Project Hail Mary? Hide spoilers."
 - "Add Project Hail Mary to my to-read shelf."
+- "Remove Project Hail Mary from my Want to Read list."
 - "I started Dune today. Move it to Currently Reading."
 - "I finished Dune yesterday. Publish my review with 5 stars, no spoilers: ..."
 
@@ -125,15 +126,17 @@ After sign-in, every library read happens over HTTP using `impit` (with Chrome b
 | `goodreads_add_to_want_to_read`   | Adds a book by `book_id` to your `to-read` shelf. Refuses to move a book that is already in your library, including books on `read` or `currently-reading`.                                                                                                                                                                                                 |
 | `goodreads_update_reading_status` | Moves a book by `book_id` to the shelf given in `status`: `currently-reading` or `read`. Refuses books already on `read` or only on custom shelves.                                                                                                                                                                                                         |
 | `goodreads_publish_review`        | Publishes `review_text` for a book in your library (`book_id`), marked with `has_spoilers`, optionally with `rating` (1 to 5 whole stars) and `finished_on` (`YYYY-MM-DD`). Does not change shelves. Overwrites different existing values only with `replace_existing`.                                                                                     |
+| `goodreads_remove_from_library`   | Permanently removes a book (`book_id`) from your library. By default, only removes a book that is solely on `to-read` with no rating, review, reading dates or private notes; otherwise requires `confirm_data_loss: true`.                                                                                                                                 |
 
 ## Privacy and security
 
 - **Password.** Prefer browser-window sign-in whenever you have a graphical desktop: you type your password only on Goodreads' page (or the sign-in provider you pick) and this server never sees it. When you configure credentials via the MCP server `env` block or a local `.env` file (ignored by Git), your password is stored in plain text on your computer (in your AI app's local config or `.env`), so be careful not to share or paste that config into bug reports or screenshots. It is sent only over HTTPS to Goodreads' sign-in form and is never returned to the AI chat or written to logs.
 - **Session.** Session cookies are stored at `~/.mcp-goodreads/cookies.json` (mode `0600` inside a `0700` directory) and restricted to `goodreads.com` domains. Browser-window sign-in also keeps a separate browser profile at `~/.mcp-goodreads/browser-profile`, apart from your everyday browser. Anyone with access to your computer account could use these files, so treat them like a logged-in session. Running `goodreads_logout` deletes both. Public catalog lookups (`goodreads_search_catalog`, `goodreads_get_catalog_book` and `goodreads_get_catalog_reviews`) are anonymous and do not send your session cookies.
-- **Limited writes.** Three tools write to your Goodreads account: `goodreads_add_to_want_to_read`, `goodreads_update_reading_status` and `goodreads_publish_review`. Each one checks a recent read of your library first. They are marked as write actions, so your AI app can ask you to confirm them, and the AI is instructed to get your confirmation before calling.
+- **Limited writes.** Four tools write to your Goodreads account: `goodreads_add_to_want_to_read`, `goodreads_update_reading_status`, `goodreads_publish_review` and `goodreads_remove_from_library`. Each one checks a recent read of your library first. They are marked as write actions, so your AI app can ask you to confirm them, and the AI is instructed to get your confirmation before calling.
   - `goodreads_add_to_want_to_read` only adds books to `to-read` and never moves a book that is already in your library.
   - `goodreads_update_reading_status` never moves a book that is already on `read`, or one that is only on custom shelves.
   - `goodreads_publish_review` refuses by default (`replace_existing: false`) to overwrite an existing review, rating or finish date with a different one. It keeps your private notes and reading date history; with `replace_existing: true`, a new `finished_on` replaces the latest finish date. **Published reviews are visible on your public Goodreads profile** and may appear in your update feed.
+  - `goodreads_remove_from_library` **permanently deletes** a book from your library: all its shelves, rating, review, reading dates and private notes. **This cannot be undone.** By default (`confirm_data_loss: false`), it only removes a book that is solely on `to-read` and has no rating, review, reading dates or private notes. If the book is on `read`, `currently-reading` or a custom shelf, or has any of that data, it refuses and lists what would be permanently deleted; it removes the book only after you explicitly confirm (`confirm_data_loss: true`). If the book is not in your library, it returns `not_in_library` and changes nothing. It is marked as destructive.
 
   All other library and catalog tools send only HTTP `GET` requests to Goodreads, except for Goodreads' own browser check when requested (using generic values, never data from your computer).
 - **Where your data goes.** From Goodreads to your computer, then to the AI app you chose, which handles it under its own privacy policy. There is no server of ours and no telemetry.
@@ -149,7 +152,7 @@ To check this yourself, start with [`goodreads-http.ts`](src/goodreads/goodreads
 
 ## Limits
 
-- You can add books to `to-read`, move them to `currently-reading` or `read`, and publish reviews and ratings, always with your confirmation. Rereading (moving a book from `read` back to `currently-reading`), deleting reviews and managing custom shelves are out of scope for safety.
+- You can add books to `to-read`, move them to `currently-reading` or `read`, publish reviews and ratings, and remove a whole book from your library (with a safeguard against data loss), always with your confirmation. Rereading (moving a book from `read` back to `currently-reading`) and editing custom shelves are out of scope for safety.
 - It reads your own library (up to 10,000 books) and public catalog search and book pages.
 - `goodreads_get_catalog_reviews` reads only the sample of about 30 reviews embedded in the public work page, not every review of the book. Long reviews are truncated at 1,500 characters.
 - Library and public catalog `GET` reads briefly retry on HTTP `429` or `503`, honoring a short `Retry-After`, and catalog requests are limited in concurrency. This does not get around pages that Goodreads blocks.

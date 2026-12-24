@@ -60,6 +60,7 @@ const account = createGoodreadsAccount({
   readReviewEditState: reviewActions.readEditState,
   submitReview: reviewActions.submitReview,
   rateBook: (kcaBookId, rating) => reviewActions.rateBook({ kcaBookId, rating }),
+  unshelveBook: reviewActions.unshelveBook,
   now: Date.now,
   waitLimitMs: WAIT_LIMIT_MS,
   cacheLifetimeMs: CACHE_LIFETIME_MS,

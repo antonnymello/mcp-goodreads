@@ -42,6 +42,9 @@ const createAccount = (overrides: Partial<AccountDependencies> = {}) => {
       overrides.submitReview ?? (async () => undefined),
     ),
     rateBook: vi.fn<AccountDependencies['rateBook']>(overrides.rateBook ?? (async () => undefined)),
+    unshelveBook: vi.fn<AccountDependencies['unshelveBook']>(
+      overrides.unshelveBook ?? (async () => undefined),
+    ),
     now: () => clock.time,
     waitLimitMs: WAIT_LIMIT_MS,
     cacheLifetimeMs: CACHE_LIFETIME_MS,
@@ -854,5 +857,278 @@ describe('publishReview', () => {
 
     await expect(account.publishReview(input)).rejects.toThrow(UnexpectedPageError);
     expect(dependencies.submitReview).not.toHaveBeenCalled();
+  });
+});
+
+describe('removeFromLibrary', () => {
+  const CHUNK_URLS = ['https://www.goodreads.com/_next/static/chunks/a.js'];
+  const cleanState = { initialShelfName: 'to-read' };
+
+  const createRemovalAccount = (
+    book: Partial<Book> = {},
+    state: Partial<ReviewEditState> = {},
+    overrides: Partial<AccountDependencies> = {},
+  ) => {
+    const shelved = {
+      books: [buildBook({ bookId: '200', title: 'Paper Boat', shelves: ['to-read'], ...book })],
+    };
+    return createAccount({
+      loadLibrary: async () => buildLibrary(shelved),
+      readReviewEditState: async () => ({
+        state: buildReviewEditState({ ...cleanState, ...state }),
+        chunkUrls: CHUNK_URLS,
+      }),
+      unshelveBook: async () => {
+        shelved.books = [];
+      },
+      ...overrides,
+    });
+  };
+
+  it('removes a clean to-read book and confirms it on the reloaded library', async () => {
+    const { account, dependencies } = createRemovalAccount();
+
+    expect(await account.removeFromLibrary('0200')).toEqual({
+      status: 'removed',
+      bookId: '200',
+      title: 'Paper Boat',
+      previousShelves: ['to-read'],
+    });
+    expect(dependencies.unshelveBook.mock.calls).toEqual([
+      [{ bookId: '200', state: buildReviewEditState(cleanState), chunkUrls: CHUNK_URLS }],
+    ]);
+    expect(dependencies.loadLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it.each<[string, Partial<Book>, Partial<ReviewEditState>]>([
+    ['shelves (read)', { shelves: ['read'] }, { initialShelfName: null }],
+    ['shelves (to-read, read)', {}, { initialShelfName: 'read' }],
+    ['shelves (to-read, did-not-finish)', { shelves: ['to-read', 'did-not-finish'] }, {}],
+    ['rating (3)', { myRating: 3 }, {}],
+    ['rating (4)', {}, { existingRating: 4 }],
+    ['review', { review: 'Quiet.' }, {}],
+    ['review', {}, { existingReviewText: 'Quiet.' }],
+    ['reading dates', { startedDates: ['2026-01'] }, {}],
+    ['reading dates', { readDates: ['2026-01-01'] }, {}],
+    ['reading dates', {}, { initialReadingSessions: [buildReadingSession()] }],
+    ['private notes', { privateNotes: 'Secret' }, {}],
+    ['private notes', {}, { initialPrivateNotes: 'Secret' }],
+  ])('refuses to lose %s until confirmed (library %o, page %o)', async (risk, book, state) => {
+    const { account, dependencies } = createRemovalAccount(book, state);
+
+    const refusal = await account.removeFromLibrary('200');
+
+    expect(refusal).toMatchObject({
+      status: 'refused',
+      bookId: '200',
+      reason: 'requires_data_loss_confirmation',
+      title: 'Paper Boat',
+      dataAtRisk: [risk],
+      message: expect.stringContaining(risk),
+    });
+    expect(JSON.stringify(refusal)).not.toMatch(/Secret|Quiet/);
+    expect(dependencies.unshelveBook).not.toHaveBeenCalled();
+
+    expect(await account.removeFromLibrary('200', { confirmDataLoss: true })).toMatchObject({
+      status: 'removed',
+    });
+    expect(dependencies.unshelveBook).toHaveBeenCalledOnce();
+  });
+
+  it('ignores blank reviews and notes', async () => {
+    const { account } = createRemovalAccount(
+      { review: ' ', privateNotes: '\n' },
+      { existingReviewText: '', initialPrivateNotes: ' ' },
+    );
+
+    expect(await account.removeFromLibrary('200')).toMatchObject({ status: 'removed' });
+  });
+
+  it('answers not_in_library without reading the page when the library proves it', async () => {
+    const { account, dependencies } = createAccount();
+
+    expect(await account.removeFromLibrary('200', { confirmDataLoss: true })).toEqual({
+      status: 'not_in_library',
+      bookId: '200',
+    });
+    expect(dependencies.readReviewEditState).not.toHaveBeenCalled();
+    expect(dependencies.unshelveBook).not.toHaveBeenCalled();
+  });
+
+  it('answers not_in_library and discards the cache when Goodreads already removed it', async () => {
+    const { account, dependencies } = createRemovalAccount(
+      { shelves: ['read'], myRating: 5 },
+      { hasViewerShelving: false },
+    );
+
+    expect(await account.removeFromLibrary('200')).toEqual({
+      status: 'not_in_library',
+      bookId: '200',
+    });
+    expect(dependencies.unshelveBook).not.toHaveBeenCalled();
+    await account.getLibrary();
+    expect(dependencies.loadLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    buildLibrary({ isComplete: false }),
+    buildLibrary({ books: [buildBook({ bookId: null })] }),
+  ])('refuses a missing book when the library cannot prove its absence', async (library) => {
+    const { account, dependencies } = createAccount({ loadLibrary: async () => library });
+
+    expect(await account.removeFromLibrary('200', { confirmDataLoss: true })).toMatchObject({
+      status: 'refused',
+      bookId: '200',
+      reason: 'incomplete_library',
+    });
+    expect(dependencies.readReviewEditState).not.toHaveBeenCalled();
+    expect(dependencies.unshelveBook).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, AccountDependencies['loadLibrary']]>([
+    [
+      'still shows the book',
+      async () => buildLibrary({ books: [buildBook({ bookId: '200', shelves: ['to-read'] })] }),
+    ],
+    ['is incomplete', async () => buildLibrary({ isComplete: false })],
+    [
+      'has an unidentified book',
+      async () => buildLibrary({ books: [buildBook({ bookId: null })] }),
+    ],
+    [
+      'fails to load',
+      async () => {
+        throw new Error('network down');
+      },
+    ],
+  ])('reports unconfirmed when the reloaded library %s', async (_label, reload) => {
+    const { account, dependencies } = createRemovalAccount();
+    await account.getLibrary();
+    dependencies.loadLibrary.mockImplementationOnce(reload);
+
+    expect(await account.removeFromLibrary('200')).toEqual({
+      status: 'unconfirmed',
+      bookId: '200',
+      title: 'Paper Boat',
+      message: expect.stringContaining('Do not repeat the operation'),
+    });
+    await account.getLibrary();
+    expect(dependencies.loadLibrary).toHaveBeenCalledTimes(3);
+    expect(dependencies.unshelveBook).toHaveBeenCalledOnce();
+  });
+
+  it('reports unconfirmed when the reload does not finish in time', async () => {
+    const { account, dependencies } = createRemovalAccount();
+    await account.getLibrary();
+    dependencies.loadLibrary.mockImplementationOnce(() => new Promise<Library>(() => undefined));
+
+    expect(await account.removeFromLibrary('200')).toMatchObject({ status: 'unconfirmed' });
+  });
+
+  it.each([new WriteOutcomeUnknownError(), new GoodreadsError('Rejected.')])(
+    'propagates %s once and reads the library again afterwards',
+    async (error) => {
+      const { account, dependencies } = createRemovalAccount(
+        {},
+        {},
+        {
+          unshelveBook: async () => {
+            throw error;
+          },
+        },
+      );
+
+      await expect(account.removeFromLibrary('200')).rejects.toBe(error);
+      expect(dependencies.unshelveBook).toHaveBeenCalledOnce();
+      await account.getLibrary();
+      expect(dependencies.loadLibrary).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('does not write when the edit page cannot be read', async () => {
+    const { account, dependencies } = createRemovalAccount(
+      {},
+      {},
+      {
+        readReviewEditState: async () => {
+          throw new UnexpectedPageError();
+        },
+      },
+    );
+
+    await expect(account.removeFromLibrary('200', { confirmDataLoss: true })).rejects.toThrow(
+      UnexpectedPageError,
+    );
+    expect(dependencies.unshelveBook).not.toHaveBeenCalled();
+  });
+
+  it('reloads a cached library that is too old to rely on for a removal', async () => {
+    const { account, dependencies, clock } = createRemovalAccount();
+    await account.getLibrary();
+    dependencies.loadLibrary.mockResolvedValueOnce(
+      buildLibrary({ books: [buildBook({ bookId: '200', shelves: ['read'] })] }),
+    );
+    clock.time = WRITE_FRESHNESS_MS;
+
+    expect(await account.removeFromLibrary('200')).toMatchObject({ status: 'refused' });
+    expect(dependencies.unshelveBook).not.toHaveBeenCalled();
+  });
+
+  it('returns loading while the library is still loading', async () => {
+    const { load, loadLibrary } = createSlowLoad();
+    const { account, dependencies } = createAccount({ loadLibrary });
+
+    expect(await account.removeFromLibrary('200')).toEqual({ status: 'loading', loadedBooks: 42 });
+    expect(dependencies.unshelveBook).not.toHaveBeenCalled();
+
+    load.resolve(buildLibrary());
+    await load.promise;
+  });
+
+  it('refuses while login is in progress', async () => {
+    const { account, dependencies, signIn } = createSlowSignIn();
+    await account.login();
+
+    await expect(account.removeFromLibrary('200')).rejects.toThrow(LoginInProgressError);
+    expect(dependencies.unshelveBook).not.toHaveBeenCalled();
+
+    signIn.resolve(true);
+    await sleep(0);
+  });
+
+  it('sends one removal when the same book is removed twice at once', async () => {
+    const { account, dependencies } = createRemovalAccount();
+
+    const results = await Promise.all([
+      account.removeFromLibrary('200'),
+      account.removeFromLibrary('200'),
+    ]);
+
+    expect(results.map(({ status }) => status)).toEqual(['removed', 'not_in_library']);
+    expect(dependencies.unshelveBook).toHaveBeenCalledOnce();
+  });
+
+  it('waits for another write and judges the removal by its result', async () => {
+    const book = { shelves: ['to-read'] };
+    const { account, dependencies } = createAccount({
+      loadLibrary: async () => buildLibrary({ books: [buildBook({ bookId: '200', ...book })] }),
+      moveBookToShelf: async (_bookId, shelf) => {
+        await sleep(1);
+        book.shelves = [shelf];
+      },
+      readReviewEditState: async () => ({
+        state: buildReviewEditState({ initialShelfName: null }),
+        chunkUrls: CHUNK_URLS,
+      }),
+    });
+
+    const [update, removal] = await Promise.all([
+      account.updateReadingStatus('200', 'read'),
+      account.removeFromLibrary('200'),
+    ]);
+
+    expect(update).toMatchObject({ status: 'updated' });
+    expect(removal).toMatchObject({ status: 'refused', dataAtRisk: ['shelves (read)'] });
+    expect(dependencies.unshelveBook).not.toHaveBeenCalled();
   });
 });

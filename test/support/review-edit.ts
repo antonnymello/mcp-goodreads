@@ -17,6 +17,7 @@ export const buildReviewEditState = (
   kcaBookId: KCA_BOOK_ID,
   routePath: '/review/edit/[id]',
   featureFlags: { noReviews: false, noNewRatings: false, noNewTextReviews: false },
+  hasViewerShelving: true,
   initialShelfName: 'read',
   initialPrivateNotes: '',
   isAlreadyOwned: false,

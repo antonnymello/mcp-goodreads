@@ -53,6 +53,7 @@ export type ReviewEditState = {
   kcaBookId: string;
   routePath: string;
   featureFlags: { noReviews: boolean; noNewRatings: boolean; noNewTextReviews: boolean };
+  hasViewerShelving: boolean;
   initialShelfName: string | null;
   initialPrivateNotes: string;
   isAlreadyOwned: boolean;
@@ -73,6 +74,8 @@ export type PublishReviewHttpInput = ReviewEditPage & {
   readingSessions: ReadingSession[];
 };
 
+export type UnshelveBookHttpInput = ReviewEditPage & { bookId: string };
+
 export type RateBookHttpInput = { kcaBookId: string; rating: number };
 
 export type NextReadingSessions =
@@ -83,13 +86,24 @@ export type ReviewActionClient = {
   readEditState: (bookId: string) => Promise<ReviewEditPage>;
   submitReview: (input: PublishReviewHttpInput) => Promise<void>;
   rateBook: (input: RateBookHttpInput) => Promise<void>;
+  unshelveBook: (input: UnshelveBookHttpInput) => Promise<void>;
+};
+
+type ServerActionName = 'submitReviewFormAction' | 'unshelveBookAction';
+
+type PageAction = {
+  bookId: string;
+  chunkUrls: string[];
+  actionName: ServerActionName;
+  body: string;
+  assertAllowed?: (state: ReviewEditState) => void;
 };
 
 const GRAPHQL_URL = `${GOODREADS_URL}/api/graphql`;
 const KCA_BOOK_ID_PREFIX = 'kca://book/';
 const CHUNK_PATH_PATTERN = /^\/_next\/static\/chunks\/.+\.js$/;
 const ACTION_REFERENCE_PATTERN =
-  /createServerReference\)?\(\s*["'`]([0-9a-f]{20,})["'`][^"'`()]*["'`]submitReviewFormAction["'`]/;
+  /createServerReference\)?\(\s*["'`]([0-9a-f]{20,})["'`][^"'`()]*["'`]([^"'`]+)["'`]/g;
 const ACTION_NOT_FOUND_HEADER = 'x-nextjs-action-not-found';
 const NEW_SESSION_ID = 'placeholder-read';
 const COMPLETED_STATE = 'COMPLETED';
@@ -201,6 +215,7 @@ const parseEditProps = (
     throw new UnexpectedPageError();
   }
   const featureFlags = expect(resolve(book.featureFlags), isRecord);
+  const viewerShelving = resolve(book.viewerShelving);
 
   return {
     kcaBookId,
@@ -210,13 +225,14 @@ const parseEditProps = (
       noNewRatings: expect(resolve(featureFlags.noNewRatings), isBoolean),
       noNewTextReviews: expect(resolve(featureFlags.noNewTextReviews), isBoolean),
     },
+    hasViewerShelving: viewerShelving !== null,
     initialShelfName: expect(resolve(props.initialShelfName) ?? null, isTextOrNull),
     initialPrivateNotes: expect(resolve(props.initialPrivateNotes), isText),
     isAlreadyOwned: expect(resolve(props.isAlreadyOwned), isBoolean),
     initialPostToBlog: expect(resolve(props.initialPostToBlog) ?? false, isBoolean),
     initialAddToUpdateFeed: expect(resolve(props.initialAddToUpdateFeed) ?? true, isBoolean),
     initialReadingSessions: expect(resolveDeep(props.initialReadingSessions), isReadingSessions),
-    ...parseExistingReview(resolver, resolve(book.viewerShelving)),
+    ...parseExistingReview(resolver, viewerShelving),
   };
 };
 
@@ -324,17 +340,24 @@ export const buildNextReadingSessions = (
   return finishSession(latestSession);
 };
 
-export const extractReviewActionHash = (script: string): string | null =>
-  ACTION_REFERENCE_PATTERN.exec(script)?.[1] ?? null;
+export const extractServerActionHash = (script: string, actionName: string): string | null => {
+  const [, actionHash] =
+    [...script.matchAll(ACTION_REFERENCE_PATTERN)].find(([, , name]) => name === actionName) ?? [];
+  return actionHash ?? null;
+};
 
-const discoverReviewActionHash = async (
+export const extractReviewActionHash = (script: string): string | null =>
+  extractServerActionHash(script, 'submitReviewFormAction');
+
+const discoverActionHash = async (
   client: HttpClient,
   chunkUrls: string[],
+  actionName: ServerActionName,
 ): Promise<string> => {
   for (const chunkUrl of chunkUrls) {
     const response = await fetchWithTrustedRedirects(client, chunkUrl, { method: 'GET' });
     if (!response.ok) continue;
-    const actionHash = extractReviewActionHash(await readBodyText(response));
+    const actionHash = extractServerActionHash(await readBodyText(response), actionName);
     if (actionHash !== null) return actionHash;
   }
   throw new UnexpectedPageError();
@@ -388,22 +411,31 @@ const readField = (
     container,
   );
 
-const readActionResults = (body: string): Record<string, unknown>[] => {
+const readActionRecords = (
+  body: string,
+): { resolver: FlightResolver; records: Record<string, unknown>[] } => {
   const rows = parseFlightRows(Buffer.from(body, 'utf8'));
-  const { resolve, resolveDeep } = createFlightResolver(rows);
+  const resolver = createFlightResolver(rows);
+  const { resolve } = resolver;
   const root = resolve('$0');
   const results =
     isRecord(root) && Object.hasOwn(root, 'a')
       ? [resolve(root.a)]
       : [...rows.keys()].map((rowId) => resolve(`$${rowId}`));
-  return results.filter(isRecord).map(({ data, errors }) => ({
+  return { resolver, records: results.filter(isRecord) };
+};
+
+const readReviewResults = (body: string): Record<string, unknown>[] => {
+  const { resolver, records } = readActionRecords(body);
+  const { resolve, resolveDeep } = resolver;
+  return records.map(({ data, errors }) => ({
     errors: resolveDeep(errors),
     legacyId: readField(resolve, resolve(data), 'shelving', 'legacyId'),
   }));
 };
 
 const assertReviewSaved = (body: string, status: number): void => {
-  const results = readActionResults(body);
+  const results = readReviewResults(body);
   if (results.some(({ errors }) => hasErrorEntries(errors))) {
     throw new GoodreadsError(
       'Goodreads rejected the review. Check the text, dates and book on Goodreads before trying again.',
@@ -414,6 +446,28 @@ const assertReviewSaved = (body: string, status: number): void => {
       !hasUnresolvedValue(errors) && (typeof legacyId === 'number' || isFilledText(legacyId)),
   );
   if (!isSaved) throw describeUnexpectedBody(body, status, new WriteOutcomeUnknownError());
+};
+
+const assertBookUnshelved = (body: string, status: number): void => {
+  const { resolver, records } = readActionRecords(body);
+  const outcomes = new Set(
+    records.map(({ success }) => resolver.resolve(success)).filter(isBoolean),
+  );
+  const [isRemoved] = outcomes;
+  if (isRemoved === undefined || outcomes.size > 1) {
+    throw describeUnexpectedBody(body, status, new WriteOutcomeUnknownError());
+  }
+  if (!isRemoved) {
+    throw new GoodreadsError(
+      'Goodreads rejected removing this book from your library. Check the book on Goodreads before trying again.',
+    );
+  }
+};
+
+const assertRemovalAllowed = ({ featureFlags }: ReviewEditState): void => {
+  if (featureFlags.noNewRatings || featureFlags.noNewTextReviews) {
+    throw new GoodreadsError('Goodreads temporarily restricted removing this book.');
+  }
 };
 
 const assertBookRated = (body: string, status: number): void => {
@@ -473,14 +527,53 @@ export const rateBookViaGraphql = async (
 };
 
 export const createReviewActionClient = (options: SessionOptions): ReviewActionClient => {
-  let cachedAction: { fingerprint: string; actionHash: string } | null = null;
+  const cachedActions = new Map<ServerActionName, { fingerprint: string; actionHash: string }>();
 
-  const findActionHash = async (client: HttpClient, chunkUrls: string[]): Promise<string> => {
+  const findActionHash = async (
+    client: HttpClient,
+    chunkUrls: string[],
+    actionName: ServerActionName,
+  ): Promise<string> => {
     const fingerprint = chunkUrls.join('|');
+    const cachedAction = cachedActions.get(actionName);
     if (cachedAction?.fingerprint === fingerprint) return cachedAction.actionHash;
-    const actionHash = await discoverReviewActionHash(client, chunkUrls);
-    cachedAction = { fingerprint, actionHash };
+    const actionHash = await discoverActionHash(client, chunkUrls, actionName);
+    cachedActions.set(actionName, { fingerprint, actionHash });
     return actionHash;
+  };
+
+  const sendPageAction = async (
+    client: HttpClient,
+    { bookId, chunkUrls, actionName, body, assertAllowed }: PageAction,
+  ): Promise<HttpResponseLike> => {
+    const url = reviewEditUrl(bookId);
+    const postAction = async (currentChunkUrls: string[]): Promise<HttpResponseLike> => {
+      const actionHash = await findActionHash(client, currentChunkUrls, actionName);
+      return sendWriteOnce(client, url, {
+        method: 'POST',
+        headers: {
+          ...SAME_ORIGIN_HEADERS,
+          accept: 'text/x-component',
+          'content-type': 'text/plain;charset=UTF-8',
+          'next-action': actionHash,
+          referer: url,
+        },
+        body,
+      });
+    };
+
+    const firstResponse = await postAction(chunkUrls);
+    if (!isActionNotFound(firstResponse)) return firstResponse;
+
+    // Next.js sends this header before running anything; the old chunks only hold the old hash, so read the page again.
+    cachedActions.delete(actionName);
+    const currentPage = await fetchReviewEditPage(client, bookId);
+    assertAllowed?.(currentPage.state);
+    const secondResponse = await postAction(currentPage.chunkUrls);
+    if (!isActionNotFound(secondResponse)) return secondResponse;
+
+    cachedActions.delete(actionName);
+    throw new UnexpectedPageError();
   };
 
   return {
@@ -492,43 +585,30 @@ export const createReviewActionClient = (options: SessionOptions): ReviewActionC
     submitReview: async (input) => {
       const { bookId, chunkUrls } = input;
       const { client, cookieJar } = await openSignedInSession(options);
-      const url = reviewEditUrl(bookId);
-      const body = buildReviewActionBody(input);
-      const postAction = async (currentChunkUrls: string[]): Promise<HttpResponseLike> => {
-        const actionHash = await findActionHash(client, currentChunkUrls);
-        return sendWriteOnce(client, url, {
-          method: 'POST',
-          headers: {
-            ...SAME_ORIGIN_HEADERS,
-            accept: 'text/x-component',
-            'content-type': 'text/plain;charset=UTF-8',
-            'next-action': actionHash,
-            referer: url,
-          },
-          body,
-        });
-      };
-
-      // Next.js sends this header before running anything; the old chunks only hold the old hash, so read the page again.
-      const repostWithCurrentAction = async (): Promise<HttpResponseLike> => {
-        cachedAction = null;
-        const currentPage = await fetchReviewEditPage(client, bookId);
-        return postAction(currentPage.chunkUrls);
-      };
-
-      const firstResponse = await postAction(chunkUrls);
-      const response = isActionNotFound(firstResponse)
-        ? await repostWithCurrentAction()
-        : firstResponse;
-      if (isActionNotFound(response)) {
-        cachedAction = null;
-        throw new UnexpectedPageError();
-      }
-
+      const response = await sendPageAction(client, {
+        bookId,
+        chunkUrls,
+        actionName: 'submitReviewFormAction',
+        body: buildReviewActionBody(input),
+      });
       assertReviewSaved(await readWriteBody(response), response.status);
       await options.cookieStore.save(cookieJar);
     },
 
     rateBook: (input) => rateBookViaGraphql(input, options),
+
+    unshelveBook: async ({ bookId, state, chunkUrls }) => {
+      assertRemovalAllowed(state);
+      const { client, cookieJar } = await openSignedInSession(options);
+      const response = await sendPageAction(client, {
+        bookId,
+        chunkUrls,
+        actionName: 'unshelveBookAction',
+        body: JSON.stringify(encodeActionValue([state.kcaBookId])),
+        assertAllowed: assertRemovalAllowed,
+      });
+      assertBookUnshelved(await readWriteBody(response), response.status);
+      await options.cookieStore.save(cookieJar);
+    },
   };
 };

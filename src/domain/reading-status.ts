@@ -19,6 +19,24 @@ export type ReadingStatusTransition =
   | { outcome: 'already_on_shelf'; shelf: TargetReadingStatus; title: string }
   | ReadingStatusRefusal;
 
+export type LibraryRemovalInput = {
+  title: string;
+  shelves: string[];
+  rating: number | null;
+  hasReview: boolean;
+  hasDates: boolean;
+  hasPrivateNotes: boolean;
+};
+
+export type LibraryRemovalDecision =
+  | { outcome: 'allow' }
+  | {
+      outcome: 'refused';
+      reason: 'requires_data_loss_confirmation';
+      dataAtRisk: string[];
+      message: string;
+    };
+
 export type CalendarDate = { year: number; month: number; day: number };
 
 const STATUS_SHELVES: readonly ReadingStatusShelf[] = ['to-read', ...EXCLUSIVE_READING_STATUSES];
@@ -73,6 +91,35 @@ export const evaluateReadingStatusTransition = (
     );
   }
   return { outcome: 'allow', previousShelf: currentShelf, existingTitle: title };
+};
+
+export const evaluateLibraryRemoval = (
+  input: LibraryRemovalInput,
+  confirmDataLoss: boolean,
+): LibraryRemovalDecision => {
+  const { title, shelves, rating, hasReview, hasDates, hasPrivateNotes } = input;
+  const hasUnknownShelves = shelves.length === 0;
+  const hasNonToReadShelf = shelves.some((shelf) => shelf !== 'to-read');
+  const shelfRisk = hasUnknownShelves
+    ? ['shelves (unknown)']
+    : hasNonToReadShelf
+      ? [`shelves (${shelves.join(', ')})`]
+      : [];
+  const dataAtRisk = [
+    ...shelfRisk,
+    ...(rating !== null ? [`rating (${rating})`] : []),
+    ...(hasReview ? ['review'] : []),
+    ...(hasDates ? ['reading dates'] : []),
+    ...(hasPrivateNotes ? ['private notes'] : []),
+  ];
+  if (dataAtRisk.length === 0 || confirmDataLoss) return { outcome: 'allow' };
+
+  return {
+    outcome: 'refused',
+    reason: 'requires_data_loss_confirmation',
+    dataAtRisk,
+    message: `Removing "${title}" would permanently delete: ${dataAtRisk.join('; ')}. Nothing was removed. Show this list to the user and get explicit confirmation before calling again with confirm_data_loss: true.`,
+  };
 };
 
 export const validateCalendarDate = (
