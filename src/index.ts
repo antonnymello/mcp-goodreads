@@ -7,6 +7,7 @@ import { createCookieStore } from './goodreads/cookie-store.js';
 import { readCredentials } from './goodreads/env.js';
 import { createGoodreadsAccount } from './goodreads/goodreads-account.js';
 import { deleteBrowserProfile, signInWithWindow } from './goodreads/goodreads-browser.js';
+import { createGoodreadsCatalog } from './goodreads/goodreads-catalog.js';
 import {
   BOOKS_PER_PAGE,
   openHttpLibraryReader,
@@ -55,6 +56,11 @@ const account = createGoodreadsAccount({
   cacheLifetimeMs: CACHE_LIFETIME_MS,
 });
 
-serveStdio(() => createServer(account, version));
+const catalog = createGoodreadsCatalog({
+  now: Date.now,
+  cacheLifetimeMs: CACHE_LIFETIME_MS,
+});
+
+serveStdio(() => createServer(account, version, catalog));
 
 process.stdin.on('end', () => process.exit(0));

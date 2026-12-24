@@ -127,7 +127,7 @@ const getHeaderValue = (
 };
 
 // Follow redirects manually so credentials and cookies never leave HTTPS Goodreads domains.
-const fetchWithTrustedRedirects = async (
+export const fetchWithTrustedRedirects = async (
   client: HttpClient,
   initialUrl: string,
   initialInit?: RequestInit,

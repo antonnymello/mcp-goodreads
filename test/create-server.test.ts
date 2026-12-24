@@ -1,5 +1,6 @@
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { CatalogBook, CatalogSearchResult, GoodreadsCatalog } from '../src/domain/catalog.js';
 import { NotSignedInError } from '../src/goodreads/errors.js';
 import type { GoodreadsAccount } from '../src/goodreads/goodreads-account.js';
 import { createServer } from '../src/mcp/create-server.js';
@@ -25,13 +26,50 @@ const library = buildLibrary({
   shelves: [{ name: 'read', bookCount: 2 }],
 });
 
+const catalogSearchResults: CatalogSearchResult[] = [
+  {
+    bookId: '456',
+    title: 'The Paper Lighthouse',
+    author: 'Clara Verne',
+    averageRating: 4.35,
+    ratingsCount: 1240,
+    pages: 312,
+    descriptionSnippet: 'A coastal keeper rebuilds a beacon from folded charts.',
+    url: 'https://www.goodreads.com/book/show/456',
+  },
+];
+
+const catalogBook: CatalogBook = {
+  bookId: '456',
+  title: 'The Paper Lighthouse',
+  authors: ['Clara Verne'],
+  description: 'A coastal keeper rebuilds a beacon from folded charts.',
+  averageRating: 4.35,
+  ratingsCount: 1240,
+  reviewsCount: 180,
+  pages: 312,
+  publishedYear: 2024,
+  firstPublishedYear: 2023,
+  publisher: 'Harbor Press',
+  language: 'English',
+  format: 'Hardcover',
+  isbn13: '9780000000456',
+  genres: ['Fiction', 'Mystery'],
+  series: ['Coastal Tales #1'],
+  awards: ['Harbor Prize (2024)'],
+  url: 'https://www.goodreads.com/book/show/456',
+};
+
 const openClients: Client[] = [];
 
 afterEach(async () => {
   await Promise.all(openClients.splice(0).map((client) => client.close()));
 });
 
-const connect = async (overrides: Partial<GoodreadsAccount> = {}) => {
+const connect = async (
+  overrides: Partial<GoodreadsAccount> = {},
+  catalogOverrides: Partial<GoodreadsCatalog> = {},
+) => {
   const account = {
     login: vi.fn<GoodreadsAccount['login']>(overrides.login ?? (async () => 'signed_in' as const)),
     logout: vi.fn<GoodreadsAccount['logout']>(overrides.logout ?? (async () => undefined)),
@@ -39,15 +77,23 @@ const connect = async (overrides: Partial<GoodreadsAccount> = {}) => {
       overrides.getLibrary ?? (async () => ({ status: 'ready', library }) as const),
     ),
   };
+  const catalog = {
+    searchBooks: vi.fn<GoodreadsCatalog['searchBooks']>(
+      catalogOverrides.searchBooks ?? (async () => catalogSearchResults),
+    ),
+    getBook: vi.fn<GoodreadsCatalog['getBook']>(
+      catalogOverrides.getBook ?? (async () => catalogBook),
+    ),
+  };
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await createServer(account, '0.0.0-test').connect(serverTransport);
+  await createServer(account, '0.0.0-test', catalog).connect(serverTransport);
   const client = new Client({ name: 'test-client', version: '0.0.0' });
   await client.connect(clientTransport);
   openClients.push(client);
 
   const call = (name: string, parameters: Record<string, unknown> = {}) =>
     client.callTool({ name, arguments: parameters });
-  return { account, client, call };
+  return { account, catalog, client, call };
 };
 
 const listedReviewIds = (data: unknown) =>
@@ -68,6 +114,8 @@ describe('MCP server', () => {
       goodreads_list_books: true,
       goodreads_get_book: true,
       goodreads_reading_stats: true,
+      goodreads_search_catalog: true,
+      goodreads_get_catalog_book: true,
     });
   });
 
@@ -211,6 +259,65 @@ describe('MCP server', () => {
     const result = await call(name, parameters);
 
     expect(result.isError).toBe(true);
+    expect(account.getLibrary).not.toHaveBeenCalled();
+  });
+
+  it('searches the public catalog with default limit and without reading the private library', async () => {
+    const { account, catalog, call } = await connect();
+
+    const result = await call('goodreads_search_catalog', { query: '  Paper Lighthouse  ' });
+
+    expect(catalog.searchBooks).toHaveBeenCalledWith('Paper Lighthouse', { limit: 5 });
+    expect(account.getLibrary).not.toHaveBeenCalled();
+    expect(result.structuredContent).toEqual({
+      query: 'Paper Lighthouse',
+      total: catalogSearchResults.length,
+      results: catalogSearchResults,
+    });
+  });
+
+  it('forwards an explicit limit when searching the public catalog', async () => {
+    const { account, catalog, call } = await connect();
+
+    const result = await call('goodreads_search_catalog', { query: 'Dune', limit: 12 });
+
+    expect(catalog.searchBooks).toHaveBeenCalledWith('Dune', { limit: 12 });
+    expect(account.getLibrary).not.toHaveBeenCalled();
+    expect(result.structuredContent).toEqual({
+      query: 'Dune',
+      total: catalogSearchResults.length,
+      results: catalogSearchResults,
+    });
+  });
+
+  it('returns public book details without reading the private library', async () => {
+    const { account, catalog, call } = await connect();
+
+    const result = await call('goodreads_get_catalog_book', { book_id: '456' });
+
+    expect(catalog.getBook).toHaveBeenCalledWith('456');
+    expect(account.getLibrary).not.toHaveBeenCalled();
+    expect(result.structuredContent).toEqual(catalogBook);
+  });
+
+  it.each([
+    ['goodreads_search_catalog', { query: '   ' }],
+    ['goodreads_search_catalog', { query: 'Dune', limit: 21 }],
+    ['goodreads_search_catalog', { query: 'Dune', limit: 0 }],
+    ['goodreads_search_catalog', { query: 'Dune', extra: true }],
+    ['goodreads_search_catalog', {}],
+    ['goodreads_get_catalog_book', { book_id: 'abc' }],
+    ['goodreads_get_catalog_book', { book_id: '' }],
+    ['goodreads_get_catalog_book', { book_id: '456', extra: true }],
+    ['goodreads_get_catalog_book', {}],
+  ])('rejects invalid catalog arguments of %s: %o', async (name, parameters) => {
+    const { account, catalog, call } = await connect();
+
+    const result = await call(name, parameters);
+
+    expect(result.isError).toBe(true);
+    expect(catalog.searchBooks).not.toHaveBeenCalled();
+    expect(catalog.getBook).not.toHaveBeenCalled();
     expect(account.getLibrary).not.toHaveBeenCalled();
   });
 
