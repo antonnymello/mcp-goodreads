@@ -4,6 +4,18 @@
   "description": "Unofficial, local, read-only MCP server to talk with an AI about your own Goodreads library",
   "type": "module",
   "license": "MIT",
+  "author": {
+    "name": "antonnymello",
+    "url": "https://github.com/antonnymello"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/antonnymello/mcp-goodreads.git"
+  },
+  "homepage": "https://github.com/antonnymello/mcp-goodreads#readme",
+  "bugs": {
+    "url": "https://github.com/antonnymello/mcp-goodreads/issues"
+  },
   "bin": {
     "mcp-goodreads": "dist/index.js"
   },

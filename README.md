@@ -46,7 +46,7 @@ claude mcp add goodreads -- npx -y mcp-goodreads
 ### From source
 
 ```sh
-git clone <your-fork-or-clone-url> mcp-goodreads
+git clone https://github.com/antonnymello/mcp-goodreads.git
 cd mcp-goodreads
 npm install
 npm run build
@@ -70,7 +70,31 @@ There are two ways to sign in. Both save your session cookies locally to `~/.mcp
 
 ### Option 2: Email and password via `.env` (no browser required)
 
-1. Copy `.env.example` to `.env` in the project directory (or in the directory where the server starts) and fill in `GOODREADS_EMAIL` and `GOODREADS_PASSWORD`. You can also pass them through the `env` field of your MCP server configuration. Never type your password in the chat.
+1. Set `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` in one of these two ways, then restart your app. Never type your password in the chat.
+   - In the `env` field of your MCP server configuration:
+
+     ```json
+     {
+       "mcpServers": {
+         "goodreads": {
+           "command": "npx",
+           "args": ["-y", "mcp-goodreads"],
+           "env": {
+             "GOODREADS_EMAIL": "you@example.com",
+             "GOODREADS_PASSWORD": "your-password"
+           }
+         }
+       }
+     }
+     ```
+
+   - In a `.env` file in the directory where the server starts. If you run from source, you can instead copy `.env.example` to `.env` in your clone folder. The file needs these two lines:
+
+     ```dotenv
+     GOODREADS_EMAIL=you@example.com
+     GOODREADS_PASSWORD=your-password
+     ```
+
 2. Call `goodreads_login` (with `method: "auto"` or `method: "credentials"`).
 3. If Goodreads requires CAPTCHA or 2FA, call `goodreads_login` with `method: "browser"` to complete verification in the browser window.
 
@@ -91,7 +115,7 @@ After sign-in, every library read happens over HTTP using `impit` (with Chrome b
 
 ## Privacy and security
 
-- **Password.** When you sign in through the browser window, you type your password only on Goodreads' page (or the sign-in provider you pick) and this server never sees it. When you use `.env`, your password stays in the local `.env` file (ignored by Git) and is sent only over HTTPS to Goodreads' sign-in form. It is never returned to the AI chat or written to logs.
+- **Password.** When you sign in through the browser window, you type your password only on Goodreads' page (or the sign-in provider you pick) and this server never sees it. When you configure credentials via the MCP server `env` block or a local `.env` file (ignored by Git), your password stays on your computer (in your AI app's local config or `.env`) and is sent only over HTTPS to Goodreads' sign-in form. It is never returned to the AI chat or written to logs.
 - **Session.** Session cookies are stored at `~/.mcp-goodreads/cookies.json` (mode `0600` inside a `0700` directory) and restricted to `goodreads.com` domains. Browser-window sign-in also keeps a separate browser profile at `~/.mcp-goodreads/browser-profile`, apart from your everyday browser. Anyone with access to your computer account could use these files, so treat them like a logged-in session. Running `goodreads_logout` deletes both.
 - **Read-only.** There are no tools that write to Goodreads. Library reads send only HTTP `GET` requests via `impit`.
 - **Where your data goes.** From Goodreads to your computer, then to the AI app you chose, which handles it under its own privacy policy. There is no server of ours and no telemetry.
@@ -122,7 +146,7 @@ To check this yourself, start with [`goodreads-http.ts`](src/goodreads/goodreads
 | Chromium installed as a Snap does not open                    | Snap may block access to the session folder. Install Chrome, Edge or Brave instead.                                                                                                                                                         |
 | "Goodreads rejected the email or password"                    | Check `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` in `.env` or your MCP server `env` configuration, then try again.                                                                                                                          |
 | "Goodreads required additional verification (CAPTCHA or 2FA)" | Call `goodreads_login` with `method: "browser"` to complete verification in the browser window.                                                                                                                                             |
-| "GOODREADS_EMAIL and GOODREADS_PASSWORD are not configured"   | Set both variables in `.env` (see `.env.example`) or in your MCP server `env` config, or call `goodreads_login` with `method: "browser"`.                                                                                                   |
+| "GOODREADS_EMAIL and GOODREADS_PASSWORD are not configured"   | Set both variables in your MCP server `env` config or in a `.env` file, or call `goodreads_login` with `method: "browser"`.                                                                                                                 |
 | "Goodreads did not serve the page"                            | Wait a few minutes and try again. If it continues, call `goodreads_login` with `method: "browser"` to renew the session or complete verification.                                                                                           |
 | "Could not open the browser window"                           | Close any other window opened by mcp-goodreads, including one from a second AI app. Check that you have a graphical desktop. On Linux without systemd, also add your `DISPLAY` and `XAUTHORITY` values to the server's `env` configuration. |
 | "A Goodreads sign-in window is still open"                    | Finish signing in, or close that window.                                                                                                                                                                                                    |
