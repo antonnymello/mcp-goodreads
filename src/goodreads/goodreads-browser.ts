@@ -2,6 +2,7 @@ import { chmod, mkdir, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { type BrowserContext, chromium, type Page, type Route } from 'playwright-core';
+import { resolveDesktopEnvironment } from './desktop-environment.js';
 import {
   AccessBlockedError,
   GoodreadsError,
@@ -49,12 +50,14 @@ const enforceReadOnly = (route: Route): Promise<void> => {
 
 const openContext = async (): Promise<BrowserContext> => {
   const executablePath = findBrowser();
+  const env = await resolveDesktopEnvironment();
   await mkdir(PROFILE_DIRECTORY, { recursive: true, mode: 0o700 });
   await chmod(PROFILE_DIRECTORY, 0o700);
   try {
     // Goodreads refuses headless browsers, so the window is always visible.
     return await chromium.launchPersistentContext(PROFILE_DIRECTORY, {
       executablePath,
+      env,
       headless: false,
       chromiumSandbox: true,
       viewport: null,
