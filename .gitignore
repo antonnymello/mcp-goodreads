@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.tgz
+*.mcpb
+.env*
+
+# Goodreads exports, captures and sessions never belong here
+*.csv
+*.har
+browser-profile/
+.claude/

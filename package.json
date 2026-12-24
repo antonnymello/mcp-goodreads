@@ -1,0 +1,48 @@
+{
+  "name": "mcp-goodreads",
+  "version": "0.1.0",
+  "description": "Unofficial, local, read-only MCP server to talk with an AI about your own Goodreads library",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "mcp-goodreads": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "goodreads",
+    "books",
+    "claude"
+  ],
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run lint && npm test && npm run build",
+    "prepublishOnly": "npm run check"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.6.0",
+    "css-select": "^7.0.0",
+    "domhandler": "^6.0.1",
+    "htmlparser2": "^12.0.0",
+    "playwright-core": "^1.66.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

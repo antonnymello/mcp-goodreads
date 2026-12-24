@@ -1,0 +1,209 @@
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { NotSignedInError } from '../src/goodreads/errors.js';
+import type { GoodreadsAccount } from '../src/goodreads/goodreads-account.js';
+import { createServer } from '../src/mcp/create-server.js';
+import { buildBook, buildLibrary } from './support/book.js';
+
+const PRIVATE_NOTES = 'Invented secret about the lantern.';
+
+const library = buildLibrary({
+  books: [
+    buildBook({
+      reviewId: '101',
+      bookId: '456',
+      title: 'The Paper Lighthouse',
+      myRating: 5,
+      review: 'Glows.',
+      privateNotes: PRIVATE_NOTES,
+      readDates: ['2024-02', '2026-12-22'],
+      addedDate: '2026-03',
+    }),
+    buildBook({ reviewId: '102', bookId: null, shelves: ['to-read'], addedDate: '2026-02' }),
+    buildBook({ reviewId: '103', addedDate: '2026-01' }),
+  ],
+  shelves: [{ name: 'read', bookCount: 2 }],
+});
+
+const openClients: Client[] = [];
+
+afterEach(async () => {
+  await Promise.all(openClients.splice(0).map((client) => client.close()));
+});
+
+const connect = async (overrides: Partial<GoodreadsAccount> = {}) => {
+  const account = {
+    login: vi.fn(overrides.login ?? (async () => 'signed_in' as const)),
+    logout: vi.fn(overrides.logout ?? (async () => undefined)),
+    getLibrary: vi.fn(
+      overrides.getLibrary ?? (async () => ({ status: 'ready', library }) as const),
+    ),
+  };
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await createServer(account, '0.0.0-test').connect(serverTransport);
+  const client = new Client({ name: 'test-client', version: '0.0.0' });
+  await client.connect(clientTransport);
+  openClients.push(client);
+
+  const call = (name: string, parameters: Record<string, unknown> = {}) =>
+    client.callTool({ name, arguments: parameters });
+  return { account, client, call };
+};
+
+const listedReviewIds = (data: unknown) =>
+  (data as { books: { reviewId: string }[] }).books.map(({ reviewId }) => reviewId);
+
+describe('MCP server', () => {
+  it('lists the tools and marks the reading ones as read-only', async () => {
+    const { client } = await connect();
+
+    const { tools } = await client.listTools();
+
+    expect(
+      Object.fromEntries(tools.map((tool) => [tool.name, tool.annotations?.readOnlyHint])),
+    ).toEqual({
+      goodreads_login: false,
+      goodreads_logout: false,
+      goodreads_list_shelves: true,
+      goodreads_list_books: true,
+      goodreads_get_book: true,
+      goodreads_reading_stats: true,
+    });
+  });
+
+  it('signs in and out through the account', async () => {
+    const { account, call } = await connect();
+
+    expect((await call('goodreads_login')).structuredContent).toMatchObject({
+      status: 'signed_in',
+    });
+    expect((await call('goodreads_logout')).structuredContent).toEqual({ status: 'signed_out' });
+    expect(account.logout).toHaveBeenCalledOnce();
+  });
+
+  it('lists shelves with the source of the data', async () => {
+    const { call } = await connect();
+
+    expect((await call('goodreads_list_shelves')).structuredContent).toEqual({
+      totalBooks: 3,
+      shelves: [{ name: 'read', bookCount: 2 }],
+      fetchedAt: library.fetchedAt,
+      isComplete: true,
+    });
+  });
+
+  it.each([
+    [0, ['101', '102'], 2],
+    [2, ['103'], null],
+    [10, [], null],
+  ])('paginates books from offset %i', async (offset, expectedReviewIds, nextOffset) => {
+    const { call } = await connect();
+
+    const { structuredContent } = await call('goodreads_list_books', { limit: 2, offset });
+
+    expect(structuredContent).toMatchObject({ total: 3, offset, nextOffset });
+    expect(listedReviewIds(structuredContent)).toEqual(expectedReviewIds);
+  });
+
+  it('filters and summarizes books without their notes or review text', async () => {
+    const { account, call } = await connect();
+
+    const result = await call('goodreads_list_books', { year_read: 2026, refresh: true });
+
+    expect(listedReviewIds(result.structuredContent)).toEqual(['101']);
+    expect(result.structuredContent).toMatchObject({
+      books: [
+        {
+          lastReadDate: '2026-12-22',
+          hasReview: true,
+          url: 'https://www.goodreads.com/book/show/456',
+        },
+      ],
+    });
+    expect(JSON.stringify(result)).not.toContain(PRIVATE_NOTES);
+    expect(JSON.stringify(result)).not.toContain('Glows.');
+    expect(account.getLibrary).toHaveBeenCalledWith({ shouldRefresh: true });
+  });
+
+  it('returns a full book and only says that private notes exist', async () => {
+    const { call } = await connect();
+
+    const result = await call('goodreads_get_book', { review_id: '101' });
+
+    expect(result.structuredContent).toMatchObject({ review: 'Glows.', hasPrivateNotes: true });
+    expect(result.structuredContent).not.toHaveProperty('privateNotes');
+    expect(JSON.stringify(result)).not.toContain(PRIVATE_NOTES);
+  });
+
+  it('includes private notes only when asked', async () => {
+    const { call } = await connect();
+
+    const result = await call('goodreads_get_book', {
+      review_id: '101',
+      include_private_notes: true,
+    });
+
+    expect(result.structuredContent).toMatchObject({ privateNotes: PRIVATE_NOTES });
+  });
+
+  it('reports an unknown review_id as an error', async () => {
+    const { call } = await connect();
+
+    const result = await call('goodreads_get_book', { review_id: '999' });
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toEqual([
+      { type: 'text', text: expect.stringContaining('No book with review_id 999') },
+    ]);
+  });
+
+  it('computes reading statistics', async () => {
+    const { call } = await connect();
+
+    const result = await call('goodreads_reading_stats', { year: 2026 });
+
+    expect(result.structuredContent).toMatchObject({ year: 2026, booksRead: 1, isComplete: true });
+  });
+
+  it('reports that the library is still loading', async () => {
+    const { call } = await connect({
+      getLibrary: async () => ({ status: 'loading', loadedBooks: 42 }),
+    });
+
+    const result = await call('goodreads_list_shelves');
+
+    expect(result.structuredContent).toMatchObject({ status: 'loading', loadedBooks: 42 });
+  });
+
+  it.each([
+    ['goodreads_list_books', { limit: 101 }],
+    ['goodreads_list_books', { offset: -1 }],
+    ['goodreads_list_books', { sort: 'color' }],
+    ['goodreads_list_books', { unknown_filter: true }],
+    ['goodreads_get_book', { review_id: 'abc' }],
+    ['goodreads_get_book', {}],
+    ['goodreads_reading_stats', { year: 26 }],
+  ])('rejects invalid arguments of %s: %o', async (name, parameters) => {
+    const { account, call } = await connect();
+
+    const result = await call(name, parameters);
+
+    expect(result.isError).toBe(true);
+    expect(account.getLibrary).not.toHaveBeenCalled();
+  });
+
+  it('tells the client how to recover when the user is not signed in', async () => {
+    const { call } = await connect({
+      getLibrary: async () => {
+        throw new NotSignedInError();
+      },
+    });
+
+    const result = await call('goodreads_list_books');
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toEqual([
+      { type: 'text', text: expect.stringContaining('goodreads_login') },
+    ]);
+  });
+});
