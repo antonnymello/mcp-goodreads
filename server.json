@@ -1,0 +1,45 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.antonnymello/mcp-goodreads",
+  "title": "Goodreads MCP",
+  "description": "Chat with AI about your Goodreads library, public books and reviews, and add to Want to Read.",
+  "repository": {
+    "url": "https://github.com/antonnymello/mcp-goodreads",
+    "source": "github",
+    "id": "1509536626"
+  },
+  "version": "0.3.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "mcp-goodreads",
+      "version": "0.3.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "GOODREADS_EMAIL",
+          "description": "Optional Goodreads account email for headless HTTP sign-in (browser sign-in is recommended on desktop).",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false
+        },
+        {
+          "name": "GOODREADS_PASSWORD",
+          "description": "Optional Goodreads account password for headless HTTP sign-in (browser sign-in is recommended on desktop).",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "GOODREADS_BROWSER_PATH",
+          "description": "Optional path to Chrome, Edge, Brave or Chromium executable when using browser-window sign-in.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

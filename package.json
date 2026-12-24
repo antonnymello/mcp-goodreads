@@ -1,7 +1,8 @@
 {
   "name": "mcp-goodreads",
-  "version": "0.3.0",
-  "description": "Unofficial, local MCP server to talk with an AI about your Goodreads library, search books and add to Want to Read",
+  "mcpName": "io.github.antonnymello/mcp-goodreads",
+  "version": "0.3.1",
+  "description": "Unofficial, local MCP server to chat with AI about your Goodreads library, search public books and reviews, and add to Want to Read",
   "type": "module",
   "license": "MIT",
   "author": {
