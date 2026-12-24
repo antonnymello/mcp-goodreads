@@ -62,7 +62,7 @@ The last command only starts the server, which then waits for an AI app to talk 
 
 There are two ways to sign in. Both save your session cookies locally to `~/.mcp-goodreads/cookies.json`.
 
-### Option 1: Browser window (default without `.env`)
+### Option 1: Browser window (recommended, default)
 
 1. Ask your AI app: "Sign me in to Goodreads." (Or call `goodreads_login` with `method: "browser"` to force the window.)
 2. A browser window opens on Goodreads' own sign-in page. Sign in there. Never type your password in the chat.
@@ -71,7 +71,9 @@ There are two ways to sign in. Both save your session cookies locally to `~/.mcp
 
 "Sign in with Google" may be refused by Google in an automated window. If so, sign in with email, Amazon or Apple.
 
-### Option 2: Email and password via `env` or `.env` (no browser required)
+### Option 2: Email and password via `env` or `.env` (for headless machines)
+
+Prefer Option 1 whenever you have a graphical desktop. Both your AI app's MCP config file and `.env` store `GOODREADS_PASSWORD` in plain text — do not paste them into bug reports, screenshots or repositories.
 
 1. Set `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` in one of these two ways, then restart your app. Never type your password in the chat.
    - In the `env` field of your MCP server configuration:
@@ -122,7 +124,7 @@ After sign-in, every library read happens over HTTP using `impit` (with Chrome b
 
 ## Privacy and security
 
-- **Password.** When you sign in through the browser window, you type your password only on Goodreads' page (or the sign-in provider you pick) and this server never sees it. When you configure credentials via the MCP server `env` block or a local `.env` file (ignored by Git), your password stays on your computer (in your AI app's local config or `.env`) and is sent only over HTTPS to Goodreads' sign-in form. It is never returned to the AI chat or written to logs.
+- **Password.** Prefer browser-window sign-in whenever you have a graphical desktop: you type your password only on Goodreads' page (or the sign-in provider you pick) and this server never sees it. When you configure credentials via the MCP server `env` block or a local `.env` file (ignored by Git), your password is stored in plain text on your computer (in your AI app's local config or `.env`), so be careful not to share or paste that config into bug reports or screenshots. It is sent only over HTTPS to Goodreads' sign-in form and is never returned to the AI chat or written to logs.
 - **Session.** Session cookies are stored at `~/.mcp-goodreads/cookies.json` (mode `0600` inside a `0700` directory) and restricted to `goodreads.com` domains. Browser-window sign-in also keeps a separate browser profile at `~/.mcp-goodreads/browser-profile`, apart from your everyday browser. Anyone with access to your computer account could use these files, so treat them like a logged-in session. Running `goodreads_logout` deletes both. Public catalog lookups (`goodreads_search_catalog`, `goodreads_get_catalog_book` and `goodreads_get_catalog_reviews`) are anonymous and do not send your session cookies.
 - **Limited writes.** The only tool that writes to your Goodreads account is `goodreads_add_to_want_to_read`. It only adds books to your `to-read` shelf and never changes a book that is already on `read`, `currently-reading` or another shelf. It is marked as a write action, so your AI app can ask you to confirm it. All other library and catalog tools send only HTTP `GET` requests to Goodreads, except for Goodreads' own browser check when requested (using generic values, never data from your computer).
 - **Where your data goes.** From Goodreads to your computer, then to the AI app you chose, which handles it under its own privacy policy. There is no server of ours and no telemetry.
