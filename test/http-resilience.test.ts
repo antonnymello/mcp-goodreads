@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { HttpClient, HttpResponseLike } from '../src/goodreads/goodreads-http.js';
+import type { HttpClient, HttpResponseLike } from '../src/goodreads/http-client.js';
 import {
   createConcurrencyLimiter,
   parseRetryAfterMs,

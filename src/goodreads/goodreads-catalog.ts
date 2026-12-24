@@ -7,20 +7,15 @@ import {
   UnexpectedPageError,
   UnreachableError,
 } from './errors.js';
-import {
-  createImpitClient,
-  fetchWithTrustedRedirects,
-  GOODREADS_URL,
-  type HttpClient,
-  type HttpClientFactory,
-  type HttpResponseLike,
-} from './goodreads-http.js';
+import { fetchWithTrustedRedirects, GOODREADS_URL } from './goodreads-http.js';
+import type { HttpClient, HttpClientFactory, HttpResponseLike } from './http-client.js';
 import {
   createConcurrencyLimiter,
   type RetryPolicy,
   retryAfterSecondsFromResponse,
   withRetry,
 } from './http-resilience.js';
+import { createImpitClient } from './impit-http-client.js';
 import { parseCatalogBookPageWithReviews, parseCatalogSearchResults } from './parse-catalog.js';
 
 export type CatalogDependencies = {

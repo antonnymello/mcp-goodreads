@@ -22,8 +22,6 @@ import {
 import {
   fetchWithTrustedRedirects,
   GOODREADS_URL,
-  type HttpClient,
-  type HttpResponseLike,
   hasWafChallenge,
   isSignInPage,
   isSignInUrl,
@@ -36,6 +34,7 @@ import {
   sendWriteOnce,
 } from './goodreads-http.js';
 import { attribute, findAll, type HtmlNode, parseHtml } from './html.js';
+import type { HttpClient, HttpResponseLike } from './http-client.js';
 import { retryAfterSecondsFromResponse } from './http-resilience.js';
 
 export type ReviewDateParts = { year: number | null; month: number | null; day: number | null };
