@@ -31,3 +31,14 @@ export type Library = {
 
 export const latestDate = (dates: PartialDate[]): PartialDate | null =>
   [...dates].sort().at(-1) ?? null;
+
+export const normalizeBookId = (bookId: string): string => bookId.replace(/^0+(?=\d)/, '');
+
+export const findBookById = (library: Library, normalizedBookId: string): Book | null =>
+  library.books.find(
+    ({ bookId }) => bookId !== null && normalizeBookId(bookId) === normalizedBookId,
+  ) ?? null;
+
+/** Only a complete library whose books are all identified proves that a book is absent. */
+export const canProveAbsence = ({ isComplete, books }: Library): boolean =>
+  isComplete && books.every(({ bookId }) => bookId !== null);

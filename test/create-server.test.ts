@@ -111,6 +111,29 @@ const connect = async (
       overrides.addToWantToRead ??
         (async (bookId) => ({ status: 'added', bookId, shelf: 'to-read' }) as const),
     ),
+    updateReadingStatus: vi.fn<GoodreadsAccount['updateReadingStatus']>(
+      overrides.updateReadingStatus ??
+        (async (bookId, shelf) => ({
+          status: 'updated',
+          bookId,
+          previousShelf: 'to-read',
+          shelf,
+          title: 'The Paper Lighthouse',
+          startedDates: [],
+          readDates: [],
+        })),
+    ),
+    publishReview: vi.fn<GoodreadsAccount['publishReview']>(
+      overrides.publishReview ??
+        (async ({ bookId, hasSpoilers }) => ({
+          status: 'published',
+          bookId,
+          title: 'The Paper Lighthouse',
+          hasSpoilers,
+          rating: 4,
+          readDates: [],
+        })),
+    ),
   };
   const catalog = {
     searchBooks: vi.fn<GoodreadsCatalog['searchBooks']>(
@@ -156,6 +179,8 @@ describe('MCP server', () => {
       goodreads_get_catalog_book: true,
       goodreads_get_catalog_reviews: true,
       goodreads_add_to_want_to_read: false,
+      goodreads_update_reading_status: false,
+      goodreads_publish_review: false,
     });
 
     const addTool = tools.find((tool) => tool.name === 'goodreads_add_to_want_to_read');
@@ -232,6 +257,7 @@ describe('MCP server', () => {
     expect(result.structuredContent).toMatchObject({
       books: [
         {
+          bookId: '456',
           lastReadDate: '2026-12-22',
           hasReview: true,
           url: 'https://www.goodreads.com/book/show/456',
@@ -531,4 +557,149 @@ describe('MCP server', () => {
       expect(account.addToWantToRead).not.toHaveBeenCalled();
     },
   );
+
+  it('marks the new write tools as destructive', async () => {
+    const { client } = await connect();
+    const { tools } = await client.listTools();
+    const annotationsOf = (name: string) => tools.find((tool) => tool.name === name)?.annotations;
+
+    expect(annotationsOf('goodreads_update_reading_status')).toEqual({
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: true,
+    });
+    expect(annotationsOf('goodreads_publish_review')).toEqual({
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    });
+  });
+
+  it('updates the reading status and warns about a missing finish date', async () => {
+    const { account, call } = await connect();
+
+    const result = await call('goodreads_update_reading_status', {
+      book_id: '456',
+      status: 'read',
+    });
+
+    expect(account.updateReadingStatus).toHaveBeenCalledWith('456', 'read');
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      status: 'updated',
+      previousShelf: 'to-read',
+      readDates: [],
+      message: expect.stringContaining('no finish date'),
+    });
+  });
+
+  it('returns refusals of the write tools as errors', async () => {
+    const { call } = await connect({
+      updateReadingStatus: async (bookId) => ({
+        status: 'refused',
+        bookId,
+        reason: 'already_read',
+        message: 'Already read.',
+      }),
+      publishReview: async ({ bookId }) => ({
+        status: 'refused',
+        bookId,
+        reason: 'existing_review',
+        message: 'Already reviewed.',
+      }),
+    });
+
+    expect(
+      await call('goodreads_update_reading_status', { book_id: '456', status: 'read' }),
+    ).toMatchObject({ isError: true, content: [{ text: 'Already read.' }] });
+    expect(
+      await call('goodreads_publish_review', {
+        book_id: '456',
+        review_text: 'Fine.',
+        has_spoilers: false,
+      }),
+    ).toMatchObject({ isError: true, content: [{ text: 'Already reviewed.' }] });
+  });
+
+  it('forwards the review with its parsed finish date and trimmed text', async () => {
+    const { account, call } = await connect();
+
+    const result = await call('goodreads_publish_review', {
+      book_id: '456',
+      review_text: '  Glows.  ',
+      has_spoilers: true,
+      rating: 4,
+      finished_on: '2024-02-29',
+    });
+
+    expect(result.structuredContent).toMatchObject({ status: 'published', bookId: '456' });
+    expect(account.publishReview).toHaveBeenCalledWith({
+      bookId: '456',
+      reviewText: 'Glows.',
+      hasSpoilers: true,
+      rating: 4,
+      finishedOn: { year: 2024, month: 2, day: 29 },
+      replaceExisting: false,
+    });
+  });
+
+  it('returns a partial publication as an error that keeps the structured result', async () => {
+    const partial = {
+      status: 'partial',
+      bookId: '456',
+      title: 'The Paper Lighthouse',
+      review: 'saved',
+      rating: 'unknown',
+      message: 'Review saved.',
+    } as const;
+    const { call } = await connect({ publishReview: async () => partial });
+
+    const result = await call('goodreads_publish_review', {
+      book_id: '456',
+      review_text: 'Glows.',
+      has_spoilers: false,
+      rating: 4,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject(partial);
+  });
+
+  it.each([
+    { finished_on: '2026-02-30' },
+    { finished_on: '9999-01-01' },
+    { finished_on: '2026-2-3' },
+    { rating: 4.5 },
+    { rating: 6 },
+    { review_text: '   ' },
+    { review_text: 'a'.repeat(20_001) },
+    { has_spoilers: undefined },
+    { extra: true },
+  ])('rejects invalid goodreads_publish_review arguments: %o', async (parameters) => {
+    const { account, call } = await connect();
+
+    const result = await call('goodreads_publish_review', {
+      book_id: '456',
+      review_text: 'Glows.',
+      has_spoilers: false,
+      ...parameters,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(account.publishReview).not.toHaveBeenCalled();
+  });
+
+  it('rejects to-read as a goodreads_update_reading_status target', async () => {
+    const { account, call } = await connect();
+
+    const result = await call('goodreads_update_reading_status', {
+      book_id: '456',
+      status: 'to-read',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(account.updateReadingStatus).not.toHaveBeenCalled();
+  });
 });

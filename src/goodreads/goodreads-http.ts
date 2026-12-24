@@ -1,5 +1,7 @@
 import { Impit, type ImpitOptions, type RequestInit } from 'impit';
 import { CookieJar } from 'tough-cookie';
+import { normalizeBookId } from '../domain/book.js';
+import type { ReadingStatusShelf } from '../domain/reading-status.js';
 import { isAwsWafChallengePage, solveAwsWafChallenge, WAF_TOKEN_COOKIE } from './aws-waf.js';
 import { type CookieStore, isGoodreadsDomain } from './cookie-store.js';
 import type { GoodreadsCredentials } from './env.js';
@@ -12,6 +14,7 @@ import {
   UnexpectedPageError,
   UnreachableError,
   VerificationRequiredError,
+  WriteOutcomeUnknownError,
 } from './errors.js';
 import {
   attribute,
@@ -113,6 +116,11 @@ const pathnameOf = (url: string): string => {
   }
 };
 
+export const isSignInUrl = (url: string): boolean => SIGN_IN_PATH_PATTERN.test(pathnameOf(url));
+
+export const isSignInPage = (html: string): boolean =>
+  findFirst(parseHtml(html), SIGN_IN_PAGE_SELECTOR) !== null;
+
 const performFetch = async (
   client: HttpClient,
   url: string,
@@ -193,7 +201,7 @@ export const fetchWithTrustedRedirects = async (
   throw new AccessBlockedError('too many redirects');
 };
 
-const readBodyText = async (response: HttpResponseLike): Promise<string> => {
+export const readBodyText = async (response: HttpResponseLike): Promise<string> => {
   try {
     return await response.text();
   } catch {
@@ -274,9 +282,9 @@ const hasVerificationChallenge = (url: string, document: HtmlNode): boolean => {
   return pathname.includes('/ap/cvf') && findFirst(document, 'input[name="code"]') !== null;
 };
 
-const hasWafChallenge = (html: string): boolean => /awswaf/i.test(html);
+export const hasWafChallenge = (html: string): boolean => /awswaf/i.test(html);
 
-const resolveUrl = (href: string, baseUrl: string): URL | null => {
+export const resolveUrl = (href: string, baseUrl: string): URL | null => {
   try {
     return new URL(href, baseUrl);
   } catch {
@@ -284,7 +292,7 @@ const resolveUrl = (href: string, baseUrl: string): URL | null => {
   }
 };
 
-const isTrustedGoodreadsUrl = (url: URL): boolean =>
+export const isTrustedGoodreadsUrl = (url: URL): boolean =>
   url.protocol === 'https:' && isGoodreadsDomain(url.hostname);
 
 const computeSecFetchSite = (targetUrl: string, refererUrl: string): string => {
@@ -377,19 +385,63 @@ const resolveSignInFormPage = async (
   });
 };
 
+export type SessionOptions = {
+  cookieStore: CookieStore;
+  createClient?: HttpClientFactory;
+};
+
+export const openSignedInSession = async ({
+  cookieStore,
+  createClient = createImpitClient,
+}: SessionOptions): Promise<{ client: HttpClient; cookieJar: CookieJar }> => {
+  const cookieJar = await cookieStore.load();
+  if (cookieJar === null || (await cookieJar.getCookies(GOODREADS_URL)).length === 0) {
+    throw new NotSignedInError();
+  }
+  return { client: createClient(cookieJar), cookieJar };
+};
+
+const isSignInRedirect = (response: HttpResponseLike, requestUrl: string): boolean => {
+  const location = response.headers?.get('location') ?? null;
+  const target = location === null ? null : resolveUrl(location, requestUrl);
+  return target !== null && isTrustedGoodreadsUrl(target) && isSignInUrl(target.toString());
+};
+
+// Once a write is sent it may have been applied, so it is never retried and redirects are not followed.
+export const sendWriteOnce = async (
+  client: HttpClient,
+  url: string,
+  init: RequestInit,
+): Promise<HttpResponseLike> => {
+  const response = await client.fetch(url, init).catch(() => {
+    throw new WriteOutcomeUnknownError();
+  });
+  if (response.status === 401 || isSignInUrl(response.url)) throw new NotSignedInError();
+  if (!REDIRECT_STATUSES.has(response.status)) return response;
+  if (isSignInRedirect(response, url)) throw new NotSignedInError();
+  throw new WriteOutcomeUnknownError();
+};
+
+export const readWriteBody = async (response: HttpResponseLike): Promise<string> => {
+  if (response.status === 202 || !response.ok) throw new WriteOutcomeUnknownError();
+  try {
+    return await response.text();
+  } catch {
+    throw new WriteOutcomeUnknownError();
+  }
+};
+
 export const openHttpLibraryReader = async (options: {
   cookieStore: CookieStore;
   createClient?: HttpClientFactory;
   retryPolicy?: Partial<RetryPolicy>;
 }): Promise<LibraryPageReader> => {
-  const { cookieStore, createClient = createImpitClient, retryPolicy } = options;
-  const cookieJar = await cookieStore.load();
-  if (cookieJar === null || (await cookieJar.getCookies(GOODREADS_URL)).length === 0) {
-    throw new NotSignedInError();
-  }
+  const { cookieStore, retryPolicy } = options;
+  const session = await openSignedInSession(options);
+  const { cookieJar } = session;
 
   const now = retryPolicy?.now ?? Date.now;
-  const client = withRetry(createClient(cookieJar), {
+  const client = withRetry(session.client, {
     ...LIBRARY_RETRY_POLICY,
     ...retryPolicy,
   });
@@ -535,33 +587,21 @@ const extractShelfCsrfToken = (document: HtmlNode): string | null => {
   return formToken.length > 0 ? formToken : null;
 };
 
-export const addBookToWantToRead = async (
+export const moveBookToShelf = async (
   rawBookId: string,
-  options: {
-    cookieStore: CookieStore;
-    createClient?: HttpClientFactory;
-  },
+  shelf: ReadingStatusShelf,
+  options: SessionOptions,
 ): Promise<void> => {
   if (!BOOK_ID_PATTERN.test(rawBookId)) {
     throw new GoodreadsError('Invalid Goodreads book_id.');
   }
-  const bookId = rawBookId.replace(/^0+(?=\d)/, '');
-
-  const { cookieStore, createClient = createImpitClient } = options;
-  const cookieJar = await cookieStore.load();
-  if (cookieJar === null || (await cookieJar.getCookies(GOODREADS_URL)).length === 0) {
-    throw new NotSignedInError();
-  }
-
-  const client = createClient(cookieJar);
+  const bookId = normalizeBookId(rawBookId);
+  const { client, cookieJar } = await openSignedInSession(options);
 
   const shelfPageResponse = await fetchWithTrustedRedirects(client, TO_READ_SHELF_URL, {
     method: 'GET',
   });
-  if (
-    SIGN_IN_PATH_PATTERN.test(pathnameOf(shelfPageResponse.url)) ||
-    shelfPageResponse.status === 401
-  ) {
+  if (isSignInUrl(shelfPageResponse.url) || shelfPageResponse.status === 401) {
     throw new NotSignedInError();
   }
   if (shelfPageResponse.status === 202 || !shelfPageResponse.ok) {
@@ -583,10 +623,10 @@ export const addBookToWantToRead = async (
     utf8: '✓',
     authenticity_token: csrfToken,
     book_id: bookId,
-    name: 'to-read',
+    name: shelf,
   });
 
-  const postResponse = await fetchWithTrustedRedirects(client, ADD_TO_SHELF_URL, {
+  const postResponse = await sendWriteOnce(client, ADD_TO_SHELF_URL, {
     method: 'POST',
     headers: {
       accept: 'text/javascript, text/html, application/xml, text/xml, */*',
@@ -602,26 +642,23 @@ export const addBookToWantToRead = async (
     body: formBody.toString(),
   });
 
-  if (SIGN_IN_PATH_PATTERN.test(pathnameOf(postResponse.url)) || postResponse.status === 401) {
-    throw new NotSignedInError();
-  }
   if (postResponse.status === 404) {
     throw new GoodreadsError(`No Goodreads book found with book_id ${bookId}.`);
   }
   if (postResponse.status === 422) {
-    throw new GoodreadsError(`Goodreads rejected adding book_id ${bookId} to the to-read shelf.`);
-  }
-  if (postResponse.status === 202 || !postResponse.ok) {
-    throw new AccessBlockedError(`HTTP ${postResponse.status}`);
+    throw new GoodreadsError(`Goodreads rejected adding book_id ${bookId} to the ${shelf} shelf.`);
   }
 
-  const postBody = await readBodyText(postResponse);
+  const postBody = await readWriteBody(postResponse);
   if (hasWafChallenge(postBody)) {
     throw new AccessBlockedError(`HTTP ${postResponse.status}`);
   }
-  if (findFirst(parseHtml(postBody), SIGN_IN_PAGE_SELECTOR) !== null) {
+  if (isSignInPage(postBody)) {
     throw new NotSignedInError();
   }
 
-  await cookieStore.save(cookieJar);
+  await options.cookieStore.save(cookieJar);
 };
+
+export const addBookToWantToRead = (rawBookId: string, options: SessionOptions): Promise<void> =>
+  moveBookToShelf(rawBookId, 'to-read', options);

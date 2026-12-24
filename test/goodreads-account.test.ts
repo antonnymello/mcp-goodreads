@@ -1,20 +1,25 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { describe, expect, it, vi } from 'vitest';
-import type { Library } from '../src/domain/book.js';
+import type { Book, Library } from '../src/domain/book.js';
 import {
   GoodreadsError,
   LibraryLoadingError,
   LoginInProgressError,
+  UnexpectedPageError,
+  WriteOutcomeUnknownError,
 } from '../src/goodreads/errors.js';
 import {
   type AccountDependencies,
   createGoodreadsAccount,
 } from '../src/goodreads/goodreads-account.js';
+import type { ReviewEditState } from '../src/goodreads/goodreads-review-edit.js';
 import { buildBook, buildLibrary } from './support/book.js';
 import { createDeferred } from './support/deferred.js';
+import { buildReadingSession, buildReviewEditState, KCA_BOOK_ID } from './support/review-edit.js';
 
 const WAIT_LIMIT_MS = 10;
 const CACHE_LIFETIME_MS = 1_000;
+const WRITE_FRESHNESS_MS = 100;
 
 const createAccount = (overrides: Partial<AccountDependencies> = {}) => {
   const clock = { time: 0 };
@@ -26,12 +31,21 @@ const createAccount = (overrides: Partial<AccountDependencies> = {}) => {
     loadLibrary: vi.fn<AccountDependencies['loadLibrary']>(
       overrides.loadLibrary ?? (async () => buildLibrary()),
     ),
-    addBookToWantToRead: vi.fn<AccountDependencies['addBookToWantToRead']>(
-      overrides.addBookToWantToRead ?? (async () => undefined),
+    moveBookToShelf: vi.fn<AccountDependencies['moveBookToShelf']>(
+      overrides.moveBookToShelf ?? (async () => undefined),
     ),
+    readReviewEditState: vi.fn<AccountDependencies['readReviewEditState']>(
+      overrides.readReviewEditState ??
+        (async () => ({ state: buildReviewEditState(), chunkUrls: [] })),
+    ),
+    submitReview: vi.fn<AccountDependencies['submitReview']>(
+      overrides.submitReview ?? (async () => undefined),
+    ),
+    rateBook: vi.fn<AccountDependencies['rateBook']>(overrides.rateBook ?? (async () => undefined)),
     now: () => clock.time,
     waitLimitMs: WAIT_LIMIT_MS,
     cacheLifetimeMs: CACHE_LIFETIME_MS,
+    writeFreshnessMs: WRITE_FRESHNESS_MS,
   };
   return { account: createGoodreadsAccount(dependencies), dependencies, clock };
 };
@@ -316,16 +330,16 @@ describe('addToWantToRead', () => {
     const result = await account.addToWantToRead('200');
 
     expect(result).toEqual({ status: 'added', bookId: '200', shelf: 'to-read' });
-    expect(dependencies.addBookToWantToRead).toHaveBeenCalledWith('200');
+    expect(dependencies.moveBookToShelf).toHaveBeenCalledWith('200', 'to-read');
     expect(dependencies.loadLibrary).toHaveBeenCalledTimes(1);
 
     await account.getLibrary();
     expect(dependencies.loadLibrary).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps the cached library when adding fails', async () => {
+  it('discards the cached library when adding fails, because the write may have been applied', async () => {
     const { account, dependencies } = createAccount({
-      addBookToWantToRead: async () => {
+      moveBookToShelf: async () => {
         throw new Error('temporary failure');
       },
     });
@@ -334,7 +348,7 @@ describe('addToWantToRead', () => {
     await expect(account.addToWantToRead('200')).rejects.toThrow('temporary failure');
 
     await account.getLibrary();
-    expect(dependencies.loadLibrary).toHaveBeenCalledTimes(1);
+    expect(dependencies.loadLibrary).toHaveBeenCalledTimes(2);
   });
 
   it('returns already_on_shelf without writing or invalidating cache when already in to-read', async () => {
@@ -360,7 +374,7 @@ describe('addToWantToRead', () => {
       shelf: 'to-read',
       title: 'Waiting on the Shelf',
     });
-    expect(dependencies.addBookToWantToRead).not.toHaveBeenCalled();
+    expect(dependencies.moveBookToShelf).not.toHaveBeenCalled();
 
     await account.getLibrary();
     expect(dependencies.loadLibrary).toHaveBeenCalledTimes(1);
@@ -387,7 +401,7 @@ describe('addToWantToRead', () => {
         shelves,
         title: 'Protected Book',
       });
-      expect(dependencies.addBookToWantToRead).not.toHaveBeenCalled();
+      expect(dependencies.moveBookToShelf).not.toHaveBeenCalled();
     },
   );
 
@@ -397,7 +411,26 @@ describe('addToWantToRead', () => {
     });
 
     await expect(account.addToWantToRead('200')).rejects.toThrow(GoodreadsError);
-    expect(dependencies.addBookToWantToRead).not.toHaveBeenCalled();
+    expect(dependencies.moveBookToShelf).not.toHaveBeenCalled();
+  });
+
+  it('refuses to add when a library book has no bookId', async () => {
+    const { account, dependencies } = createAccount({
+      loadLibrary: async () => buildLibrary({ books: [buildBook({ bookId: null })] }),
+    });
+
+    await expect(account.addToWantToRead('200')).rejects.toThrow(GoodreadsError);
+    expect(dependencies.moveBookToShelf).not.toHaveBeenCalled();
+  });
+
+  it('reloads a library that is cached but too old to rely on for a write', async () => {
+    const { account, dependencies, clock } = createAccount();
+    await account.getLibrary();
+    clock.time = WRITE_FRESHNESS_MS;
+
+    await account.addToWantToRead('200');
+
+    expect(dependencies.loadLibrary).toHaveBeenCalledTimes(2);
   });
 
   it('returns loading while the library is still loading', async () => {
@@ -405,7 +438,7 @@ describe('addToWantToRead', () => {
     const { account, dependencies } = createAccount({ loadLibrary });
 
     expect(await account.addToWantToRead('200')).toEqual({ status: 'loading', loadedBooks: 42 });
-    expect(dependencies.addBookToWantToRead).not.toHaveBeenCalled();
+    expect(dependencies.moveBookToShelf).not.toHaveBeenCalled();
 
     load.resolve(buildLibrary());
     await load.promise;
@@ -416,7 +449,7 @@ describe('addToWantToRead', () => {
     await account.login();
 
     await expect(account.addToWantToRead('200')).rejects.toThrow(LoginInProgressError);
-    expect(dependencies.addBookToWantToRead).not.toHaveBeenCalled();
+    expect(dependencies.moveBookToShelf).not.toHaveBeenCalled();
 
     signIn.resolve(true);
     await sleep(0);
@@ -432,7 +465,7 @@ describe('addToWantToRead', () => {
             ? [buildBook({ bookId: '200', title: 'Newly Shelved', shelves: ['to-read'] })]
             : [],
         }),
-      addBookToWantToRead: async () => {
+      moveBookToShelf: async () => {
         await writeDeferred.promise;
         hasBeenAdded = true;
       },
@@ -442,7 +475,7 @@ describe('addToWantToRead', () => {
     const first = account.addToWantToRead('200');
     const second = account.addToWantToRead('200');
     await sleep(0);
-    expect(dependencies.addBookToWantToRead).toHaveBeenCalledTimes(1);
+    expect(dependencies.moveBookToShelf).toHaveBeenCalledTimes(1);
 
     writeDeferred.resolve();
     const [firstResult, secondResult] = await Promise.all([first, second]);
@@ -454,7 +487,7 @@ describe('addToWantToRead', () => {
       shelf: 'to-read',
       title: 'Newly Shelved',
     });
-    expect(dependencies.addBookToWantToRead).toHaveBeenCalledTimes(1);
+    expect(dependencies.moveBookToShelf).toHaveBeenCalledTimes(1);
     expect(dependencies.loadLibrary).toHaveBeenCalledTimes(2);
   });
 
@@ -484,7 +517,7 @@ describe('addToWantToRead', () => {
           signIn: track(true),
           deleteSession: track(undefined),
           loadLibrary: track(buildLibrary()),
-          addBookToWantToRead: track(undefined),
+          moveBookToShelf: track(undefined),
         });
 
         if (shouldWarmCache) {
@@ -518,6 +551,308 @@ describe('addToWantToRead', () => {
       shelves: ['read'],
       title: 'Already Read',
     });
-    expect(dependencies.addBookToWantToRead).not.toHaveBeenCalled();
+    expect(dependencies.moveBookToShelf).not.toHaveBeenCalled();
+  });
+});
+
+describe('updateReadingStatus', () => {
+  const createShelfAccount = (overrides: Partial<AccountDependencies> = {}) => {
+    const shelf = { shelves: ['to-read'] };
+    return createAccount({
+      loadLibrary: async () =>
+        buildLibrary({ books: [buildBook({ bookId: '200', title: 'Paper Boat', ...shelf })] }),
+      moveBookToShelf: async (_bookId, target) => {
+        shelf.shelves = [target];
+      },
+      ...overrides,
+    });
+  };
+
+  it('moves the book and confirms it on the reloaded library', async () => {
+    const { account, dependencies } = createShelfAccount();
+
+    expect(await account.updateReadingStatus('0200', 'read')).toEqual({
+      status: 'updated',
+      bookId: '200',
+      previousShelf: 'to-read',
+      shelf: 'read',
+      title: 'Paper Boat',
+      startedDates: [],
+      readDates: [],
+    });
+    expect(dependencies.moveBookToShelf.mock.calls).toEqual([['200', 'read']]);
+    expect(dependencies.loadLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not write when already on the shelf or refused, and keeps the cache', async () => {
+    const { account, dependencies } = createAccount({
+      loadLibrary: async () => buildLibrary({ books: [buildBook({ bookId: '200' })] }),
+    });
+
+    expect(await account.updateReadingStatus('200', 'read')).toMatchObject({
+      status: 'already_on_shelf',
+    });
+    expect(await account.updateReadingStatus('200', 'currently-reading')).toMatchObject({
+      status: 'refused',
+      reason: 'already_read',
+    });
+    expect(dependencies.moveBookToShelf).not.toHaveBeenCalled();
+    expect(dependencies.loadLibrary).toHaveBeenCalledOnce();
+  });
+
+  it('reports unconfirmed when the reloaded library does not reflect the move', async () => {
+    const { account, dependencies } = createShelfAccount({
+      moveBookToShelf: async () => undefined,
+    });
+
+    expect(await account.updateReadingStatus('200', 'read')).toMatchObject({
+      status: 'unconfirmed',
+      shelf: 'read',
+    });
+    await account.getLibrary();
+    expect(dependencies.loadLibrary).toHaveBeenCalledTimes(3);
+  });
+
+  it('reports unconfirmed when the reload fails or does not finish in time', async () => {
+    const reloads: AccountDependencies['loadLibrary'][] = [
+      async () => {
+        throw new Error('network down');
+      },
+      () => new Promise<Library>(() => undefined),
+    ];
+    for (const reload of reloads) {
+      const { account, dependencies } = createShelfAccount();
+      await account.getLibrary();
+      dependencies.loadLibrary.mockImplementationOnce(reload);
+
+      expect(await account.updateReadingStatus('200', 'read')).toMatchObject({
+        status: 'unconfirmed',
+      });
+    }
+  });
+
+  it('propagates an unknown outcome and reads the library again afterwards', async () => {
+    const { account, dependencies } = createShelfAccount({
+      moveBookToShelf: async () => {
+        throw new WriteOutcomeUnknownError();
+      },
+    });
+
+    await expect(account.updateReadingStatus('200', 'read')).rejects.toThrow(
+      WriteOutcomeUnknownError,
+    );
+    await account.getLibrary();
+    expect(dependencies.loadLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends one write when the same change is requested twice at once', async () => {
+    const { account, dependencies } = createShelfAccount();
+
+    const results = await Promise.all([
+      account.updateReadingStatus('200', 'read'),
+      account.updateReadingStatus('200', 'read'),
+    ]);
+
+    expect(results.map(({ status }) => status)).toEqual(['updated', 'already_on_shelf']);
+    expect(dependencies.moveBookToShelf).toHaveBeenCalledOnce();
+  });
+});
+
+describe('publishReview', () => {
+  const input = { bookId: '200', reviewText: 'Quiet and bright.', hasSpoilers: false };
+
+  const createReviewAccount = (
+    state: Partial<ReviewEditState> = {},
+    overrides: Partial<AccountDependencies> = {},
+    book: Partial<Book> = {},
+  ) =>
+    createAccount({
+      loadLibrary: async () =>
+        buildLibrary({ books: [buildBook({ bookId: '200', title: 'Paper Boat', ...book })] }),
+      readReviewEditState: async () => ({
+        state: buildReviewEditState(state),
+        chunkUrls: ['https://www.goodreads.com/_next/static/chunks/a.js'],
+      }),
+      ...overrides,
+    });
+
+  it('saves the review before the rating and confirms both on the reloaded library', async () => {
+    const writes: string[] = [];
+    const saved: Partial<Book> = {};
+    const { account, dependencies } = createReviewAccount(
+      {},
+      {
+        loadLibrary: async () =>
+          buildLibrary({ books: [buildBook({ bookId: '200', title: 'Paper Boat', ...saved })] }),
+        submitReview: async ({ reviewText }) => {
+          writes.push('review');
+          Object.assign(saved, { review: reviewText, readDates: ['2026-12-20'] });
+        },
+        rateBook: async (_kcaBookId, rating) => {
+          writes.push('rating');
+          Object.assign(saved, { myRating: rating });
+        },
+      },
+    );
+    const finishedOn = { year: 2026, month: 12, day: 20 };
+
+    expect(await account.publishReview({ ...input, rating: 4, finishedOn })).toEqual({
+      status: 'published',
+      bookId: '200',
+      title: 'Paper Boat',
+      hasSpoilers: false,
+      rating: 4,
+      readDates: ['2026-12-20'],
+    });
+    expect(writes).toEqual(['review', 'rating']);
+    expect(dependencies.rateBook).toHaveBeenCalledWith(KCA_BOOK_ID, 4);
+    expect(dependencies.submitReview.mock.calls[0]?.[0].readingSessions).toMatchObject([
+      { endedDate: finishedOn },
+    ]);
+  });
+
+  it('refuses a book outside the library without reading the edit page', async () => {
+    const { account, dependencies } = createAccount();
+
+    expect(await account.publishReview(input)).toMatchObject({
+      status: 'refused',
+      reason: 'not_in_library',
+    });
+    expect(dependencies.readReviewEditState).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Partial<ReviewEditState>, object]>([
+    ['existing_review', { existingReviewText: 'Older text' }, {}],
+    ['existing_review', { existingReviewText: input.reviewText, existingSpoilerStatus: true }, {}],
+    ['existing_rating', { existingRating: 3.5 }, { rating: 4 }],
+    [
+      'existing_read_date',
+      {
+        initialReadingSessions: [
+          buildReadingSession({ endedDate: { year: 2025, month: 1, day: 2 } }),
+        ],
+      },
+      { finishedOn: { year: 2026, month: 1, day: 2 } },
+    ],
+    [
+      'reviews_disabled',
+      { featureFlags: { noReviews: true, noNewRatings: false, noNewTextReviews: false } },
+      { replaceExisting: true },
+    ],
+    [
+      'reviews_disabled',
+      { featureFlags: { noReviews: false, noNewRatings: false, noNewTextReviews: true } },
+      {},
+    ],
+    [
+      'ratings_disabled',
+      { featureFlags: { noReviews: false, noNewRatings: true, noNewTextReviews: false } },
+      { rating: 4 },
+    ],
+  ])('refuses with %s without writing (%o)', async (reason, state, extraInput) => {
+    const { account, dependencies } = createReviewAccount(state);
+
+    expect(await account.publishReview({ ...input, ...extraInput })).toMatchObject({
+      status: 'refused',
+      reason,
+    });
+    expect(dependencies.submitReview).not.toHaveBeenCalled();
+    expect(dependencies.rateBook).not.toHaveBeenCalled();
+  });
+
+  it('overwrites a different review and rating when asked to replace them', async () => {
+    const { account, dependencies } = createReviewAccount({
+      existingReviewText: 'Older text',
+      existingRating: 2,
+    });
+
+    await account.publishReview({ ...input, rating: 4, replaceExisting: true });
+
+    expect(dependencies.submitReview).toHaveBeenCalledOnce();
+    expect(dependencies.rateBook).toHaveBeenCalledOnce();
+  });
+
+  it('sends nothing when everything is already published', async () => {
+    const { account, dependencies } = createReviewAccount({
+      existingReviewText: input.reviewText,
+      existingRating: 4,
+    });
+
+    expect(await account.publishReview({ ...input, rating: 4 })).toEqual({
+      status: 'already_published',
+      bookId: '200',
+      title: 'Paper Boat',
+      hasSpoilers: false,
+      rating: 4,
+    });
+    expect(dependencies.submitReview).not.toHaveBeenCalled();
+    expect(dependencies.rateBook).not.toHaveBeenCalled();
+  });
+
+  it('sends only the rating when the review is unchanged and propagates its failure', async () => {
+    const { account, dependencies } = createReviewAccount(
+      { existingReviewText: input.reviewText },
+      {
+        rateBook: async () => {
+          throw new WriteOutcomeUnknownError();
+        },
+      },
+    );
+
+    await expect(account.publishReview({ ...input, rating: 4 })).rejects.toThrow(
+      WriteOutcomeUnknownError,
+    );
+    expect(dependencies.submitReview).not.toHaveBeenCalled();
+  });
+
+  it('does not rate when saving the review fails, and discards the cached library', async () => {
+    const { account, dependencies } = createReviewAccount(
+      {},
+      {
+        submitReview: async () => {
+          throw new WriteOutcomeUnknownError();
+        },
+      },
+    );
+
+    await expect(account.publishReview({ ...input, rating: 4 })).rejects.toThrow(
+      WriteOutcomeUnknownError,
+    );
+    expect(dependencies.rateBook).not.toHaveBeenCalled();
+    await account.getLibrary();
+    expect(dependencies.loadLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['unknown', new WriteOutcomeUnknownError()],
+    ['failed', new GoodreadsError('Rejected.')],
+  ])('reports a partial result with rating %s after the review is saved', async (rating, error) => {
+    const { account } = createReviewAccount(
+      {},
+      {
+        rateBook: async () => {
+          throw error;
+        },
+      },
+    );
+
+    expect(await account.publishReview({ ...input, rating: 4 })).toMatchObject({
+      status: 'partial',
+      review: 'saved',
+      rating,
+    });
+  });
+
+  it('reports unconfirmed when the reloaded library lacks the review', async () => {
+    const { account } = createReviewAccount();
+
+    expect(await account.publishReview(input)).toMatchObject({ status: 'unconfirmed' });
+  });
+
+  it('refuses to write when the edit page lost private notes the library has', async () => {
+    const { account, dependencies } = createReviewAccount({}, {}, { privateNotes: 'Secret' });
+
+    await expect(account.publishReview(input)).rejects.toThrow(UnexpectedPageError);
+    expect(dependencies.submitReview).not.toHaveBeenCalled();
   });
 });
