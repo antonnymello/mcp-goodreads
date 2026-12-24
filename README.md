@@ -18,9 +18,9 @@ Unofficial. Not affiliated with Goodreads or Amazon. Version 0.1 is read-only. U
 You need:
 
 - [Node.js](https://nodejs.org) 20.19 or newer.
-- Only if you sign in through the browser window: a graphical desktop and Chrome, Edge, Brave or Chromium already installed (no browser is downloaded). If you set `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` in `.env`, the server runs over HTTP with no browser and no graphical desktop.
+- Only if you sign in through the browser window: a graphical desktop and Chrome, Edge, Brave or Chromium already installed (no browser is downloaded). If you set `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` via environment variables or `.env`, the server runs over HTTP with no browser and no graphical desktop.
 
-It runs on your computer (a local "stdio" MCP server). It works with desktop and terminal apps such as Claude Desktop, Claude Code, Cursor and Codex. It does **not** work with claude.ai in the browser, the mobile apps or ChatGPT on the web.
+It runs on your computer (a local "stdio" MCP server). It works with desktop and terminal apps such as Claude Desktop, Claude Code, Cursor, Codex and Gemini CLI. It does **not** work with claude.ai in the browser, the mobile apps or ChatGPT on the web.
 
 **Claude Code**
 
@@ -68,7 +68,7 @@ There are two ways to sign in. Both save your session cookies locally to `~/.mcp
 
 "Sign in with Google" may be refused by Google in an automated window. If so, sign in with email, Amazon or Apple.
 
-### Option 2: Email and password via `.env` (no browser required)
+### Option 2: Email and password via `env` or `.env` (no browser required)
 
 1. Set `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` in one of these two ways, then restart your app. Never type your password in the chat.
    - In the `env` field of your MCP server configuration:
@@ -104,14 +104,14 @@ After sign-in, every library read happens over HTTP using `impit` (with Chrome b
 
 ## Tools
 
-| Tool                      | What it does                                                                                                                                                                                                                                |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `goodreads_login`         | Signs in to Goodreads and saves session cookies locally. Supports `method`: `"auto"` (default: uses `.env` if set, otherwise opens the browser window), `"credentials"` (HTTP login using `.env`), or `"browser"` (browser sign-in window). |
-| `goodreads_logout`        | Deletes the session stored on your computer. Your Goodreads account does not change.                                                                                                                                                        |
-| `goodreads_list_shelves`  | Lists your shelves and how many books each has.                                                                                                                                                                                             |
-| `goodreads_list_books`    | Lists, searches, filters and sorts your books.                                                                                                                                                                                              |
-| `goodreads_get_book`      | Shows everything about one book in your library, including your review and reading dates.                                                                                                                                                   |
-| `goodreads_reading_stats` | Books and pages read, ratings, books per year and top authors, based on your `read` shelf.                                                                                                                                                  |
+| Tool                      | What it does                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `goodreads_login`         | Signs in to Goodreads and saves session cookies locally. Supports `method`: `"auto"` (default: uses `env`/`.env` credentials if set and falls back to the browser window if verification or a block occurs, otherwise opens the browser window), `"credentials"` (HTTP login using `env`/`.env` without fallback), or `"browser"` (browser sign-in window). |
+| `goodreads_logout`        | Deletes the session stored on your computer. Your Goodreads account does not change.                                                                                                                                                                                                                                                                        |
+| `goodreads_list_shelves`  | Lists your shelves and how many books each has.                                                                                                                                                                                                                                                                                                             |
+| `goodreads_list_books`    | Lists, searches, filters and sorts your books.                                                                                                                                                                                                                                                                                                              |
+| `goodreads_get_book`      | Shows everything about one book in your library, including your review and reading dates.                                                                                                                                                                                                                                                                   |
+| `goodreads_reading_stats` | Books and pages read, ratings, books per year and top authors, based on your `read` shelf.                                                                                                                                                                                                                                                                  |
 
 ## Privacy and security
 
@@ -134,7 +134,7 @@ To check this yourself, start with [`goodreads-http.ts`](src/goodreads/goodreads
 - Read-only. Writing reviews is **planned**, always with your confirmation. It is not available yet.
 - It reads only your own library, up to 10,000 books.
 - It has been tested only on Linux with Brave so far. macOS, Windows and other browsers should work, but reports are welcome.
-- It works on headless servers when you sign in with `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` in `.env` (HTTP mode). If Goodreads requires CAPTCHA/2FA or rotates its AWS WAF challenge hashes/format, HTTP sign-in or challenge recovery may stop working and fall back to browser-window sign-in (which requires a graphical desktop).
+- It works on headless servers when you sign in with `GOODREADS_EMAIL` and `GOODREADS_PASSWORD` via environment variables or `.env` (HTTP mode). If Goodreads requires CAPTCHA/2FA or rotates its AWS WAF challenge hashes/format, HTTP sign-in or challenge recovery may stop working and fall back to browser-window sign-in (which requires a graphical desktop).
 
 ## Troubleshooting
 
