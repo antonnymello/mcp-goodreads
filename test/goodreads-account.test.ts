@@ -15,9 +15,13 @@ const CACHE_LIFETIME_MS = 1_000;
 const createAccount = (overrides: Partial<AccountDependencies> = {}) => {
   const clock = { time: 0 };
   const dependencies = {
-    signIn: vi.fn(overrides.signIn ?? (async () => true)),
-    deleteSession: vi.fn(overrides.deleteSession ?? (async () => undefined)),
-    loadLibrary: vi.fn(overrides.loadLibrary ?? (async () => buildLibrary())),
+    signIn: vi.fn<AccountDependencies['signIn']>(overrides.signIn ?? (async () => true)),
+    deleteSession: vi.fn<AccountDependencies['deleteSession']>(
+      overrides.deleteSession ?? (async () => undefined),
+    ),
+    loadLibrary: vi.fn<AccountDependencies['loadLibrary']>(
+      overrides.loadLibrary ?? (async () => buildLibrary()),
+    ),
     now: () => clock.time,
     waitLimitMs: WAIT_LIMIT_MS,
     cacheLifetimeMs: CACHE_LIFETIME_MS,
@@ -136,6 +140,16 @@ describe('library cache', () => {
 });
 
 describe('login and logout', () => {
+  it('passes auto by default and forwards explicit login methods', async () => {
+    const { account, dependencies } = createAccount();
+
+    await account.login();
+    await account.login({ method: 'credentials' });
+    await account.login({ method: 'browser' });
+
+    expect(dependencies.signIn.mock.calls).toEqual([['auto'], ['credentials'], ['browser']]);
+  });
+
   it.each([
     [true, 'signed_in'],
     [false, 'not_completed'],

@@ -1,0 +1,437 @@
+import { Impit, type ImpitOptions, type RequestInit } from 'impit';
+import { CookieJar } from 'tough-cookie';
+import { type CookieStore, isGoodreadsDomain } from './cookie-store.js';
+import type { GoodreadsCredentials } from './env.js';
+import {
+  AccessBlockedError,
+  InvalidCredentialsError,
+  NotSignedInError,
+  UnexpectedPageError,
+  UnreachableError,
+  VerificationRequiredError,
+} from './errors.js';
+import {
+  attribute,
+  findAll,
+  findFirst,
+  type HtmlElement,
+  type HtmlNode,
+  parseHtml,
+} from './html.js';
+import type { LibraryPageReader } from './library-loader.js';
+
+export const BOOKS_PER_PAGE = 100;
+export const GOODREADS_URL = 'https://www.goodreads.com';
+export const SIGNED_IN_SELECTOR = 'a[href*="/review/list/"][href*="nav_mybooks"]';
+
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAXIMUM_REDIRECTS = 10;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const PRESERVE_BODY_REDIRECT_STATUSES = new Set([307, 308]);
+const LIBRARY_SELECTOR = '#books, #paginatedShelfList';
+const SIGN_IN_PATH_PATTERN = /^\/(user\/sign_in|ap\/signin)/;
+const VERIFICATION_PATH_PATTERN = /^\/ap\/(cvf|mfa)/;
+const SIGN_IN_FORM_SELECTOR = 'form[name="signIn"], form[action*="/ap/signin"]';
+const SIGN_IN_PAGE_SELECTOR = `${SIGN_IN_FORM_SELECTOR}, a[href*="/ap/signin"]`;
+const VERIFICATION_SELECTOR = [
+  '#auth-captcha-image',
+  'input[name="cvf_captcha_input"]',
+  '#auth-mfa-form',
+  'input[name="otpCode"]',
+  '#cvf-page-content',
+].join(', ');
+const AUTH_ERROR_SELECTOR = '#auth-error-message-box, #auth-warning-message-box, .a-alert-error';
+const IGNORED_INPUT_TYPES = new Set(['submit', 'button', 'image', 'reset']);
+
+export type HttpResponseLike = {
+  status: number;
+  ok: boolean;
+  url: string;
+  headers?: { get: (name: string) => string | null };
+  text: () => Promise<string>;
+};
+
+export type HttpClient = {
+  fetch: (url: string, init?: RequestInit) => Promise<HttpResponseLike>;
+};
+
+export type HttpClientFactory = (cookieJar: CookieJar) => HttpClient;
+
+type FetchedPage = {
+  response: HttpResponseLike;
+  html: string;
+  document: HtmlNode;
+};
+
+export const libraryUrl = (pageNumber: number): string => {
+  const parameters = new URLSearchParams({
+    shelf: '#ALL#',
+    view: 'table',
+    sort: 'date_added',
+    order: 'd',
+    per_page: String(BOOKS_PER_PAGE),
+    page: String(pageNumber),
+  });
+  return `${GOODREADS_URL}/review/list?${parameters}`;
+};
+
+export const buildImpitOptions = (cookieJar: CookieJar): ImpitOptions => ({
+  browser: 'chrome',
+  http3: true,
+  ignoreTlsErrors: false,
+  cookieJar,
+  followRedirects: false,
+  timeout: REQUEST_TIMEOUT_MS,
+});
+
+export const createImpitClient: HttpClientFactory = (cookieJar) =>
+  new Impit(buildImpitOptions(cookieJar));
+
+const pathnameOf = (url: string): string => {
+  try {
+    return new URL(url).pathname;
+  } catch {
+    return '';
+  }
+};
+
+const performFetch = async (
+  client: HttpClient,
+  url: string,
+  init?: RequestInit,
+): Promise<HttpResponseLike> => {
+  try {
+    return await client.fetch(url, init);
+  } catch {
+    throw new UnreachableError();
+  }
+};
+
+const getHeaderValue = (
+  headers: RequestInit['headers'],
+  targetName: string,
+): string | undefined => {
+  if (headers === undefined) return undefined;
+  const lowerTarget = targetName.toLowerCase();
+  if (headers instanceof Headers) return headers.get(targetName) ?? undefined;
+  if (Array.isArray(headers)) {
+    const match = headers.find(([name]) => name.toLowerCase() === lowerTarget);
+    return match?.[1];
+  }
+  const entry = Object.entries(headers).find(([name]) => name.toLowerCase() === lowerTarget);
+  return entry?.[1];
+};
+
+// Follow redirects manually so credentials and cookies never leave HTTPS Goodreads domains.
+const fetchWithTrustedRedirects = async (
+  client: HttpClient,
+  initialUrl: string,
+  initialInit?: RequestInit,
+): Promise<HttpResponseLike> => {
+  let currentUrl = initialUrl;
+  let currentInit = initialInit;
+
+  for (let redirectCount = 0; redirectCount <= MAXIMUM_REDIRECTS; redirectCount += 1) {
+    const parsedCurrent = resolveUrl(currentUrl, GOODREADS_URL);
+    if (parsedCurrent === null || !isTrustedGoodreadsUrl(parsedCurrent)) {
+      throw new UnexpectedPageError();
+    }
+
+    const response = await performFetch(client, currentUrl, currentInit);
+    if (!REDIRECT_STATUSES.has(response.status)) return response;
+
+    const location = response.headers?.get('location') ?? null;
+    if (location === null) return response;
+    if (redirectCount === MAXIMUM_REDIRECTS) {
+      throw new AccessBlockedError('too many redirects');
+    }
+
+    const nextUrl = resolveUrl(location, currentUrl);
+    if (nextUrl === null || !isTrustedGoodreadsUrl(nextUrl)) {
+      throw new UnexpectedPageError();
+    }
+
+    const currentMethod = currentInit?.method ?? 'GET';
+    if (
+      PRESERVE_BODY_REDIRECT_STATUSES.has(response.status) &&
+      currentMethod === 'POST' &&
+      currentInit?.body !== undefined
+    ) {
+      throw new UnexpectedPageError();
+    }
+
+    const referer = getHeaderValue(currentInit?.headers, 'referer');
+    const nextUrlString = nextUrl.toString();
+    const nextHeaders = navigationHeaders(nextUrlString, referer);
+    currentUrl = nextUrlString;
+    currentInit =
+      nextHeaders === undefined ? { method: 'GET' } : { method: 'GET', headers: nextHeaders };
+  }
+
+  throw new AccessBlockedError('too many redirects');
+};
+
+const readBodyText = async (response: HttpResponseLike): Promise<string> => {
+  try {
+    return await response.text();
+  } catch {
+    throw new UnreachableError();
+  }
+};
+
+const fetchOkPage = async (
+  client: HttpClient,
+  url: string,
+  init?: RequestInit,
+): Promise<FetchedPage> => {
+  const response = await fetchWithTrustedRedirects(client, url, init);
+  if (response.status === 202 || !response.ok) {
+    throw new AccessBlockedError(`HTTP ${response.status}`);
+  }
+  const html = await readBodyText(response);
+  return { response, html, document: parseHtml(html) };
+};
+
+const hasVerificationChallenge = (url: string, document: HtmlNode): boolean => {
+  const pathname = pathnameOf(url);
+  if (VERIFICATION_PATH_PATTERN.test(pathname)) return true;
+  if (findFirst(document, VERIFICATION_SELECTOR) !== null) return true;
+  return pathname.includes('/ap/cvf') && findFirst(document, 'input[name="code"]') !== null;
+};
+
+const hasWafChallenge = (html: string): boolean => /awswaf/i.test(html);
+
+const resolveUrl = (href: string, baseUrl: string): URL | null => {
+  try {
+    return new URL(href, baseUrl);
+  } catch {
+    return null;
+  }
+};
+
+const isTrustedGoodreadsUrl = (url: URL): boolean =>
+  url.protocol === 'https:' && isGoodreadsDomain(url.hostname);
+
+const computeSecFetchSite = (targetUrl: string, refererUrl: string): string => {
+  const target = resolveUrl(targetUrl, GOODREADS_URL);
+  const referer = resolveUrl(refererUrl, GOODREADS_URL);
+  if (target === null || referer === null) return 'cross-site';
+  if (target.origin === referer.origin) return 'same-origin';
+  if (isGoodreadsDomain(target.hostname) && isGoodreadsDomain(referer.hostname)) {
+    return 'same-site';
+  }
+  return 'cross-site';
+};
+
+// Keep Sec-Fetch-Site aligned with Referer so impit replaces it in Chrome's native header position.
+const navigationHeaders = (
+  targetUrl: string,
+  refererUrl?: string,
+): Record<string, string> | undefined => {
+  if (refererUrl === undefined) return undefined;
+  return {
+    'sec-fetch-site': computeSecFetchSite(targetUrl, refererUrl),
+    referer: refererUrl,
+  };
+};
+
+const findEmailSignInUrl = (document: HtmlNode, baseUrl: string): string | null => {
+  const links = findAll(document, 'a[href*="/ap/signin"]');
+  for (const link of links) {
+    const href = attribute(link, 'href');
+    if (href === null) continue;
+    const resolvedUrl = resolveUrl(href, baseUrl);
+    if (
+      resolvedUrl !== null &&
+      isTrustedGoodreadsUrl(resolvedUrl) &&
+      !resolvedUrl.searchParams.has('identityProvider')
+    ) {
+      return resolvedUrl.toString();
+    }
+  }
+  return null;
+};
+
+const buildSignInFormBody = (
+  form: HtmlElement,
+  credentials: GoodreadsCredentials,
+): URLSearchParams => {
+  const formBody = new URLSearchParams();
+  const inputs = findAll(form, 'input[name]');
+  const hasRememberMe = inputs.some((input) => attribute(input, 'name') === 'rememberMe');
+
+  for (const input of inputs) {
+    const name = attribute(input, 'name');
+    if (name === null || name === 'rememberMe') continue;
+    const type = (attribute(input, 'type') ?? 'text').toLowerCase();
+    if (IGNORED_INPUT_TYPES.has(type)) continue;
+    if ((type === 'checkbox' || type === 'radio') && attribute(input, 'checked') === null) {
+      continue;
+    }
+    formBody.set(name, attribute(input, 'value') ?? '');
+  }
+
+  formBody.set('email', credentials.email);
+  formBody.set('password', credentials.password);
+  if (hasRememberMe) formBody.set('rememberMe', 'true');
+
+  return formBody;
+};
+
+const resolveSignInFormPage = async (
+  client: HttpClient,
+  signInPage: FetchedPage,
+): Promise<FetchedPage> => {
+  if (findFirst(signInPage.document, SIGN_IN_FORM_SELECTOR) !== null) return signInPage;
+
+  const emailSignInUrl = findEmailSignInUrl(signInPage.document, signInPage.response.url);
+  if (emailSignInUrl === null) {
+    if (hasVerificationChallenge(signInPage.response.url, signInPage.document)) {
+      throw new VerificationRequiredError();
+    }
+    if (hasWafChallenge(signInPage.html)) {
+      throw new AccessBlockedError(`HTTP ${signInPage.response.status}`);
+    }
+    throw new UnexpectedPageError();
+  }
+
+  return fetchOkPage(client, emailSignInUrl, {
+    method: 'GET',
+    headers: navigationHeaders(emailSignInUrl, signInPage.response.url),
+  });
+};
+
+export const openHttpLibraryReader = async (options: {
+  cookieStore: CookieStore;
+  createClient?: HttpClientFactory;
+}): Promise<LibraryPageReader> => {
+  const { cookieStore, createClient = createImpitClient } = options;
+  const cookieJar = await cookieStore.load();
+  if (cookieJar === null || (await cookieJar.getCookies(GOODREADS_URL)).length === 0) {
+    throw new NotSignedInError();
+  }
+
+  const client = createClient(cookieJar);
+  const state: { hasSuccessfulRead: boolean; lastPageUrl?: string } = {
+    hasSuccessfulRead: false,
+  };
+
+  return {
+    readPage: async (pageNumber) => {
+      const targetUrl = libraryUrl(pageNumber);
+      const headers = navigationHeaders(targetUrl, state.lastPageUrl);
+      const response = await fetchWithTrustedRedirects(
+        client,
+        targetUrl,
+        headers === undefined ? { method: 'GET' } : { method: 'GET', headers },
+      );
+      const pathname = pathnameOf(response.url);
+
+      if (SIGN_IN_PATH_PATTERN.test(pathname) || response.status === 401) {
+        throw new NotSignedInError();
+      }
+      if (response.status === 202 || !response.ok) {
+        throw new AccessBlockedError(`HTTP ${response.status}`);
+      }
+
+      const html = await readBodyText(response);
+      const document = parseHtml(html);
+
+      if (findFirst(document, LIBRARY_SELECTOR) !== null) {
+        state.hasSuccessfulRead = true;
+        state.lastPageUrl = response.url;
+        return html;
+      }
+      if (findFirst(document, SIGN_IN_PAGE_SELECTOR) !== null) {
+        throw new NotSignedInError();
+      }
+      throw new AccessBlockedError(`HTTP ${response.status} without library content`);
+    },
+
+    close: async () => {
+      if (state.hasSuccessfulRead) {
+        await cookieStore.save(cookieJar);
+      }
+    },
+  };
+};
+
+export const signInWithCredentials = async (
+  credentials: GoodreadsCredentials,
+  options: {
+    cookieStore: CookieStore;
+    createClient?: HttpClientFactory;
+  },
+): Promise<boolean> => {
+  const { cookieStore, createClient = createImpitClient } = options;
+  const cookieJar = new CookieJar();
+  const client = createClient(cookieJar);
+
+  const signInPage = await fetchOkPage(client, `${GOODREADS_URL}/user/sign_in`, { method: 'GET' });
+  const formPage = await resolveSignInFormPage(client, signInPage);
+  const form = findFirst(formPage.document, SIGN_IN_FORM_SELECTOR);
+
+  if (form === null) {
+    if (hasVerificationChallenge(formPage.response.url, formPage.document)) {
+      throw new VerificationRequiredError();
+    }
+    if (hasWafChallenge(formPage.html)) {
+      throw new AccessBlockedError(`HTTP ${formPage.response.status}`);
+    }
+    throw new UnexpectedPageError();
+  }
+
+  const resolvedActionUrl = resolveUrl(
+    attribute(form, 'action') ?? formPage.response.url,
+    formPage.response.url,
+  );
+  if (resolvedActionUrl === null || !isTrustedGoodreadsUrl(resolvedActionUrl)) {
+    throw new UnexpectedPageError();
+  }
+  const actionUrl = resolvedActionUrl.toString();
+  const formBody = buildSignInFormBody(form, credentials);
+  const postPage = await fetchOkPage(client, actionUrl, {
+    method: 'POST',
+    headers: {
+      'cache-control': 'max-age=0',
+      ...navigationHeaders(actionUrl, formPage.response.url),
+      'content-type': 'application/x-www-form-urlencoded',
+      origin: new URL(formPage.response.url).origin,
+    },
+    body: formBody.toString(),
+  });
+
+  if (hasVerificationChallenge(postPage.response.url, postPage.document)) {
+    throw new VerificationRequiredError();
+  }
+  if (hasWafChallenge(postPage.html)) {
+    throw new AccessBlockedError(`HTTP ${postPage.response.status}`);
+  }
+  if (findFirst(postPage.document, AUTH_ERROR_SELECTOR) !== null) {
+    throw new InvalidCredentialsError();
+  }
+  if (findFirst(postPage.document, SIGNED_IN_SELECTOR) !== null) {
+    await cookieStore.save(cookieJar);
+    return true;
+  }
+  if (SIGN_IN_PATH_PATTERN.test(pathnameOf(postPage.response.url))) {
+    throw new InvalidCredentialsError();
+  }
+
+  const homeUrl = `${GOODREADS_URL}/`;
+  const homePage = await fetchOkPage(client, homeUrl, {
+    method: 'GET',
+    headers: navigationHeaders(homeUrl, postPage.response.url),
+  });
+  if (hasVerificationChallenge(homePage.response.url, homePage.document)) {
+    throw new VerificationRequiredError();
+  }
+  if (hasWafChallenge(homePage.html)) {
+    throw new AccessBlockedError(`HTTP ${homePage.response.status}`);
+  }
+  if (findFirst(homePage.document, SIGNED_IN_SELECTOR) !== null) {
+    await cookieStore.save(cookieJar);
+    return true;
+  }
+  throw new InvalidCredentialsError();
+};

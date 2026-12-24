@@ -2,13 +2,15 @@ import type { Library } from '../domain/book.js';
 import { createBackgroundTask, STILL_RUNNING } from './background-task.js';
 import { LibraryLoadingError, LoginInProgressError } from './errors.js';
 
+export type LoginMethod = 'auto' | 'credentials' | 'browser';
+
 export type LoginStatus = 'signed_in' | 'waiting_for_user' | 'not_completed';
 
 export type LibraryResult =
   { status: 'ready'; library: Library } | { status: 'loading'; loadedBooks: number };
 
 export type AccountDependencies = {
-  signIn: () => Promise<boolean>;
+  signIn: (method: LoginMethod) => Promise<boolean>;
   deleteSession: () => Promise<void>;
   loadLibrary: (onProgress: (loadedBooks: number) => void) => Promise<Library>;
   now: () => number;
@@ -17,7 +19,7 @@ export type AccountDependencies = {
 };
 
 export type GoodreadsAccount = {
-  login: () => Promise<LoginStatus>;
+  login: (options?: { method?: LoginMethod }) => Promise<LoginStatus>;
   logout: () => Promise<void>;
   getLibrary: (options?: { shouldRefresh?: boolean }) => Promise<LibraryResult>;
 };
@@ -27,10 +29,11 @@ export const createGoodreadsAccount = (dependencies: AccountDependencies): Goodr
   let cachedLibrary: { library: Library; loadedAt: number } | null = null;
   let loadedBooks = 0;
   let pendingDeletion: Promise<void> | null = null;
+  let pendingLoginMethod: LoginMethod = 'auto';
 
   const loginTask = createBackgroundTask(async () => {
     cachedLibrary = null;
-    return signIn();
+    return signIn(pendingLoginMethod);
   }, waitLimitMs);
 
   const libraryTask = createBackgroundTask(async () => {
@@ -49,10 +52,11 @@ export const createGoodreadsAccount = (dependencies: AccountDependencies): Goodr
 
   // Each operation checks the others and starts without awaiting in between, or parallel calls would overlap.
   return {
-    login: async () => {
+    login: async ({ method = 'auto' } = {}) => {
       while (pendingDeletion !== null) await pendingDeletion;
       if (libraryTask.isRunning()) throw new LibraryLoadingError();
       libraryTask.discardOutcome();
+      if (!loginTask.isRunning()) pendingLoginMethod = method;
       const isSignedIn = await loginTask.waitForOutcome();
       if (isSignedIn === STILL_RUNNING) return 'waiting_for_user';
       return isSignedIn ? 'signed_in' : 'not_completed';

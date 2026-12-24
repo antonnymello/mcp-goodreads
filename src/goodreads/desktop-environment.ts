@@ -12,6 +12,12 @@ const DESKTOP_VARIABLES = [
 ];
 
 const SESSION_TIMEOUT_MS = 5_000;
+const SENSITIVE_VARIABLES = new Set(['GOODREADS_EMAIL', 'GOODREADS_PASSWORD']);
+
+const stripSensitiveVariables = (environment: Environment): Environment =>
+  Object.fromEntries(
+    Object.entries(environment).filter(([name]) => !SENSITIVE_VARIABLES.has(name)),
+  );
 
 const readSystemdSession = async (environment: Environment): Promise<string> => {
   const { stdout } = await promisify(execFile)('systemctl', ['--user', 'show-environment'], {
@@ -38,11 +44,15 @@ export const resolveDesktopEnvironment = async (
   environment: Environment = process.env,
   readSession: (environment: Environment) => Promise<string> = readSystemdSession,
 ): Promise<Environment> => {
-  const hasDisplay = Boolean(environment.DISPLAY || environment.WAYLAND_DISPLAY);
-  if (platform !== 'linux' || hasDisplay) return environment;
+  const sanitizedEnvironment = stripSensitiveVariables(environment);
+  const hasDisplay = Boolean(sanitizedEnvironment.DISPLAY || sanitizedEnvironment.WAYLAND_DISPLAY);
+  if (platform !== 'linux' || hasDisplay) return sanitizedEnvironment;
   try {
-    return { ...parseDesktopVariables(await readSession(environment)), ...environment };
+    return {
+      ...parseDesktopVariables(await readSession(sanitizedEnvironment)),
+      ...sanitizedEnvironment,
+    };
   } catch {
-    return environment;
+    return sanitizedEnvironment;
   }
 };

@@ -62,4 +62,22 @@ describe('resolveDesktopEnvironment', () => {
 
     expect(environment).toEqual(received);
   });
+
+  it('strips Goodreads credentials before calling systemctl or returning the child env', async () => {
+    const readSession = createSessionReader();
+
+    const environment = await resolveDesktopEnvironment(
+      'linux',
+      {
+        HOME: '/invented/home',
+        GOODREADS_EMAIL: 'reader@example.test',
+        GOODREADS_PASSWORD: 'invented-password',
+      },
+      readSession,
+    );
+
+    expect(readSession).toHaveBeenCalledWith({ HOME: '/invented/home' });
+    expect(environment).not.toHaveProperty('GOODREADS_EMAIL');
+    expect(environment).not.toHaveProperty('GOODREADS_PASSWORD');
+  });
 });

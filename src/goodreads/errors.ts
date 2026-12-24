@@ -23,7 +23,31 @@ export class LibraryLoadingError extends GoodreadsError {
 export class AccessBlockedError extends GoodreadsError {
   constructor(details: string) {
     super(
-      `Goodreads did not serve the page (${details}). Wait a few minutes before trying again. If it persists, call goodreads_login so the user can complete any verification in the window.`,
+      `Goodreads did not serve the page (${details}). Wait a few minutes before trying again. If it persists, call goodreads_login with method: "browser" to renew the session or complete verification in the browser window.`,
+    );
+  }
+}
+
+export class InvalidCredentialsError extends GoodreadsError {
+  constructor() {
+    super(
+      'Goodreads rejected the email or password configured in GOODREADS_EMAIL and GOODREADS_PASSWORD. Check those values and try again.',
+    );
+  }
+}
+
+export class VerificationRequiredError extends GoodreadsError {
+  constructor() {
+    super(
+      'Goodreads required additional verification (CAPTCHA or 2FA) during email/password sign-in. Call goodreads_login with method: "browser" to complete verification in the browser window.',
+    );
+  }
+}
+
+export class MissingCredentialsError extends GoodreadsError {
+  constructor() {
+    super(
+      'GOODREADS_EMAIL and GOODREADS_PASSWORD are not configured in .env or the environment. Set both variables or call goodreads_login with method: "browser".',
     );
   }
 }

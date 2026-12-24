@@ -33,9 +33,9 @@ afterEach(async () => {
 
 const connect = async (overrides: Partial<GoodreadsAccount> = {}) => {
   const account = {
-    login: vi.fn(overrides.login ?? (async () => 'signed_in' as const)),
-    logout: vi.fn(overrides.logout ?? (async () => undefined)),
-    getLibrary: vi.fn(
+    login: vi.fn<GoodreadsAccount['login']>(overrides.login ?? (async () => 'signed_in' as const)),
+    logout: vi.fn<GoodreadsAccount['logout']>(overrides.logout ?? (async () => undefined)),
+    getLibrary: vi.fn<GoodreadsAccount['getLibrary']>(
       overrides.getLibrary ?? (async () => ({ status: 'ready', library }) as const),
     ),
   };
@@ -77,8 +77,30 @@ describe('MCP server', () => {
     expect((await call('goodreads_login')).structuredContent).toMatchObject({
       status: 'signed_in',
     });
+    expect(account.login).toHaveBeenCalledWith({ method: 'auto' });
     expect((await call('goodreads_logout')).structuredContent).toEqual({ status: 'signed_out' });
     expect(account.logout).toHaveBeenCalledOnce();
+  });
+
+  it.each(['credentials', 'browser'] as const)(
+    'forwards goodreads_login method %s to the account',
+    async (method) => {
+      const { account, call } = await connect();
+
+      const result = await call('goodreads_login', { method });
+
+      expect(result.structuredContent).toMatchObject({ status: 'signed_in' });
+      expect(account.login).toHaveBeenCalledWith({ method });
+    },
+  );
+
+  it('rejects an invalid goodreads_login method', async () => {
+    const { account, call } = await connect();
+
+    const result = await call('goodreads_login', { method: 'invalid' });
+
+    expect(result.isError).toBe(true);
+    expect(account.login).not.toHaveBeenCalled();
   });
 
   it('lists shelves with the source of the data', async () => {
