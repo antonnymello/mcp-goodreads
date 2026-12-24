@@ -113,6 +113,24 @@ const LIBRARY_HTML = `
   </html>
 `;
 
+const WAF_ENDPOINT = 'https://abc.def.sa-east-1.token.awswaf.com/abc/def/ghi';
+const WAF_CHALLENGE_HTML = `
+  <html>
+    <head>
+      <script>
+        window.gokuProps = { "key": "invented-key" };
+      </script>
+      <script src="${WAF_ENDPOINT}/challenge.js"></script>
+    </head>
+  </html>
+`;
+const WAF_CHALLENGE_SCRIPT = `
+  var config = {
+    'apiVersion': function() { return '20261224'; },
+    'networkBandwidthSizes': function() { return '1024,10240,102400,1048576'; }
+  };
+`;
+
 describe('buildImpitOptions', () => {
   it('enables Chrome impersonation, HTTP/3, strict TLS and manual redirect validation', () => {
     const cookieJar = new CookieJar();
@@ -215,6 +233,53 @@ describe('openHttpLibraryReader', () => {
     await expect(reader.readPage(1)).rejects.toThrow(NotSignedInError);
     await reader.close();
     expect(store.save).not.toHaveBeenCalled();
+  });
+
+  it('solves an AWS WAF challenge, saves aws-waf-token and retries the library page', async () => {
+    const cookieJar = await createSignedInCookieJar();
+    const { store, savedJars } = createMemoryCookieStore(cookieJar);
+    let libraryRequests = 0;
+    const fetchMock = vi.fn<HttpClient['fetch']>(async (url, init) => {
+      if (url === libraryUrl(1)) {
+        libraryRequests += 1;
+        return libraryRequests === 1
+          ? createResponse({ status: 202, url, body: WAF_CHALLENGE_HTML })
+          : createResponse({ url, body: LIBRARY_HTML });
+      }
+      if (url === `${WAF_ENDPOINT}/challenge.js`) {
+        return createResponse({ url, body: WAF_CHALLENGE_SCRIPT });
+      }
+      if (url === `${WAF_ENDPOINT}/inputs?client=browser&v=20261224`) {
+        return createResponse({
+          url,
+          body: JSON.stringify({
+            challenge: { input: 'invented-challenge', region: 'sa-east-1' },
+            challenge_type: 'ha9faaffd31b4d5ede2a2e19d2d7fd525f66fee61911511960dcbb52d3c48ce25',
+            difficulty: 3,
+          }),
+        });
+      }
+      if (url === `${WAF_ENDPOINT}/mp_verify?region=sa-east-1`) {
+        expect(init?.method).toBe('POST');
+        return createResponse({
+          url,
+          body: JSON.stringify({ token: 'solved-token', inputs: null }),
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const reader = await openHttpLibraryReader({
+      cookieStore: store,
+      createClient: () => ({ fetch: fetchMock }),
+    });
+
+    expect(await reader.readPage(1)).toBe(LIBRARY_HTML);
+    expect(libraryRequests).toBe(2);
+    await reader.close();
+    expect(store.save).toHaveBeenCalledOnce();
+    const savedHeader = savedJars[0]?.getCookieStringSync(libraryUrl(1));
+    expect(savedHeader).toContain('aws-waf-token=solved-token');
   });
 
   it.each([202, 403, 503])('throws AccessBlockedError on HTTP %i', async (status) => {
@@ -429,6 +494,60 @@ describe('signInWithCredentials', () => {
         referer: `${GOODREADS_URL}/welcome`,
       },
     });
+  });
+
+  it('solves a WAF challenge reached after the sign-in POST redirect and retries with GET', async () => {
+    const { store, savedJars } = createMemoryCookieStore();
+    let signInPostCount = 0;
+    let homeGetCount = 0;
+    const fetchMock = vi.fn<HttpClient['fetch']>(async (url, init) => {
+      if (url === `${GOODREADS_URL}/user/sign_in`) {
+        return createResponse({ url, body: EMAIL_FORM_HTML });
+      }
+      if (url === 'https://www.goodreads.com/ap/signin/session-42') {
+        signInPostCount += 1;
+        return createResponse({ status: 302, url, location: '/' });
+      }
+      if (url === `${GOODREADS_URL}/`) {
+        homeGetCount += 1;
+        expect(init?.method).toBe('GET');
+        return homeGetCount === 1
+          ? createResponse({ status: 202, url, body: WAF_CHALLENGE_HTML })
+          : createResponse({ url, body: SIGNED_IN_HTML });
+      }
+      if (url === `${WAF_ENDPOINT}/challenge.js`) {
+        return createResponse({ url, body: WAF_CHALLENGE_SCRIPT });
+      }
+      if (url === `${WAF_ENDPOINT}/inputs?client=browser&v=20261224`) {
+        return createResponse({
+          url,
+          body: JSON.stringify({
+            challenge: { input: 'invented-challenge', region: 'sa-east-1' },
+            challenge_type: 'ha9faaffd31b4d5ede2a2e19d2d7fd525f66fee61911511960dcbb52d3c48ce25',
+            difficulty: 3,
+          }),
+        });
+      }
+      if (url === `${WAF_ENDPOINT}/mp_verify?region=sa-east-1`) {
+        return createResponse({
+          url,
+          body: JSON.stringify({ token: 'solved-token', inputs: null }),
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const result = await signInWithCredentials(credentials, {
+      cookieStore: store,
+      createClient: () => ({ fetch: fetchMock }),
+    });
+
+    expect(result).toBe(true);
+    expect(signInPostCount).toBe(1);
+    expect(homeGetCount).toBe(2);
+    expect(store.save).toHaveBeenCalledOnce();
+    const savedHeader = savedJars[0]?.getCookieStringSync(GOODREADS_URL);
+    expect(savedHeader).toContain('aws-waf-token=solved-token');
   });
 
   it('throws InvalidCredentialsError without leaking credentials when auth error box is returned', async () => {

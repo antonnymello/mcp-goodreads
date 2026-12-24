@@ -1,5 +1,6 @@
 import { Impit, type ImpitOptions, type RequestInit } from 'impit';
 import { CookieJar } from 'tough-cookie';
+import { isAwsWafChallengePage, solveAwsWafChallenge, WAF_TOKEN_COOKIE } from './aws-waf.js';
 import { type CookieStore, isGoodreadsDomain } from './cookie-store.js';
 import type { GoodreadsCredentials } from './env.js';
 import {
@@ -180,12 +181,46 @@ const readBodyText = async (response: HttpResponseLike): Promise<string> => {
   }
 };
 
+const saveWafToken = async (cookieJar: CookieJar, token: string): Promise<void> => {
+  await cookieJar.setCookie(
+    `${WAF_TOKEN_COOKIE}=${token}; Domain=goodreads.com; Path=/; Secure; SameSite=Lax`,
+    GOODREADS_URL,
+  );
+};
+
+const fetchWithWafRecovery = async (
+  client: HttpClient,
+  cookieJar: CookieJar,
+  url: string,
+  init?: RequestInit,
+): Promise<HttpResponseLike> => {
+  const response = await fetchWithTrustedRedirects(client, url, init);
+  if (response.status !== 202) return response;
+
+  const html = await readBodyText(response);
+  if (!isAwsWafChallengePage(html)) {
+    throw new AccessBlockedError(`HTTP ${response.status}`);
+  }
+  const targetUrl = resolveUrl(response.url, GOODREADS_URL);
+  const domain = targetUrl?.hostname ?? 'www.goodreads.com';
+  const token = await solveAwsWafChallenge({ client, html, domain });
+  if (token === null) {
+    throw new AccessBlockedError(`HTTP ${response.status}`);
+  }
+  await saveWafToken(cookieJar, token);
+
+  const isGet = (init?.method ?? 'GET').toUpperCase() === 'GET';
+  const retryInit = isGet ? init : { method: 'GET' as const };
+  return fetchWithTrustedRedirects(client, response.url, retryInit);
+};
+
 const fetchOkPage = async (
   client: HttpClient,
+  cookieJar: CookieJar,
   url: string,
   init?: RequestInit,
 ): Promise<FetchedPage> => {
-  const response = await fetchWithTrustedRedirects(client, url, init);
+  const response = await fetchWithWafRecovery(client, cookieJar, url, init);
   if (response.status === 202 || !response.ok) {
     throw new AccessBlockedError(`HTTP ${response.status}`);
   }
@@ -281,6 +316,7 @@ const buildSignInFormBody = (
 
 const resolveSignInFormPage = async (
   client: HttpClient,
+  cookieJar: CookieJar,
   signInPage: FetchedPage,
 ): Promise<FetchedPage> => {
   if (findFirst(signInPage.document, SIGN_IN_FORM_SELECTOR) !== null) return signInPage;
@@ -296,7 +332,7 @@ const resolveSignInFormPage = async (
     throw new UnexpectedPageError();
   }
 
-  return fetchOkPage(client, emailSignInUrl, {
+  return fetchOkPage(client, cookieJar, emailSignInUrl, {
     method: 'GET',
     headers: navigationHeaders(emailSignInUrl, signInPage.response.url),
   });
@@ -321,8 +357,9 @@ export const openHttpLibraryReader = async (options: {
     readPage: async (pageNumber) => {
       const targetUrl = libraryUrl(pageNumber);
       const headers = navigationHeaders(targetUrl, state.lastPageUrl);
-      const response = await fetchWithTrustedRedirects(
+      const response = await fetchWithWafRecovery(
         client,
+        cookieJar,
         targetUrl,
         headers === undefined ? { method: 'GET' } : { method: 'GET', headers },
       );
@@ -368,8 +405,10 @@ export const signInWithCredentials = async (
   const cookieJar = new CookieJar();
   const client = createClient(cookieJar);
 
-  const signInPage = await fetchOkPage(client, `${GOODREADS_URL}/user/sign_in`, { method: 'GET' });
-  const formPage = await resolveSignInFormPage(client, signInPage);
+  const signInPage = await fetchOkPage(client, cookieJar, `${GOODREADS_URL}/user/sign_in`, {
+    method: 'GET',
+  });
+  const formPage = await resolveSignInFormPage(client, cookieJar, signInPage);
   const form = findFirst(formPage.document, SIGN_IN_FORM_SELECTOR);
 
   if (form === null) {
@@ -391,7 +430,7 @@ export const signInWithCredentials = async (
   }
   const actionUrl = resolvedActionUrl.toString();
   const formBody = buildSignInFormBody(form, credentials);
-  const postPage = await fetchOkPage(client, actionUrl, {
+  const postPage = await fetchOkPage(client, cookieJar, actionUrl, {
     method: 'POST',
     headers: {
       'cache-control': 'max-age=0',
@@ -420,7 +459,7 @@ export const signInWithCredentials = async (
   }
 
   const homeUrl = `${GOODREADS_URL}/`;
-  const homePage = await fetchOkPage(client, homeUrl, {
+  const homePage = await fetchOkPage(client, cookieJar, homeUrl, {
     method: 'GET',
     headers: navigationHeaders(homeUrl, postPage.response.url),
   });
