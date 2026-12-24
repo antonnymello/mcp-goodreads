@@ -83,7 +83,7 @@ export const createServer = (account: GoodreadsAccount, version: string): McpSer
           .enum(['auto', 'credentials', 'browser'])
           .default('auto')
           .describe(
-            'How to sign in: "auto" uses GOODREADS_EMAIL/GOODREADS_PASSWORD from .env when set or opens the browser window otherwise; "credentials" signs in over HTTP using .env; "browser" opens the Goodreads sign-in window.',
+            'How to sign in: "auto" uses GOODREADS_EMAIL/GOODREADS_PASSWORD from .env when set and falls back to the browser window if Goodreads requires verification or blocks HTTP sign-in; "credentials" signs in over HTTP using .env without fallback; "browser" opens the Goodreads sign-in window.',
           ),
       }),
       annotations: { ...READ_ONLY, readOnlyHint: false },

@@ -5,8 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { createCookieStore } from './goodreads/cookie-store.js';
 import { readCredentials } from './goodreads/env.js';
-import { MissingCredentialsError } from './goodreads/errors.js';
-import { createGoodreadsAccount, type LoginMethod } from './goodreads/goodreads-account.js';
+import { createGoodreadsAccount } from './goodreads/goodreads-account.js';
 import { deleteBrowserProfile, signInWithWindow } from './goodreads/goodreads-browser.js';
 import {
   BOOKS_PER_PAGE,
@@ -14,6 +13,7 @@ import {
   signInWithCredentials,
 } from './goodreads/goodreads-http.js';
 import { loadLibrary } from './goodreads/library-loader.js';
+import { createSignInHandler } from './goodreads/sign-in.js';
 import { createServer } from './mcp/create-server.js';
 
 const MAXIMUM_PAGES = 100;
@@ -31,14 +31,11 @@ const { version } = JSON.parse(
 
 const cookieStore = createCookieStore();
 
-const signIn = async (method: LoginMethod): Promise<boolean> => {
-  if (method === 'browser') return signInWithWindow({ cookieStore });
-
-  const credentials = readCredentials(process.env, DOT_ENV_PATHS);
-  if (credentials !== null) return signInWithCredentials(credentials, { cookieStore });
-  if (method === 'credentials') throw new MissingCredentialsError();
-  return signInWithWindow({ cookieStore });
-};
+const signIn = createSignInHandler({
+  readCredentials: () => readCredentials(process.env, DOT_ENV_PATHS),
+  signInWithCredentials: (credentials) => signInWithCredentials(credentials, { cookieStore }),
+  signInWithWindow: () => signInWithWindow({ cookieStore }),
+});
 
 const account = createGoodreadsAccount({
   signIn,
