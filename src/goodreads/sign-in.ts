@@ -2,7 +2,9 @@ import type { GoodreadsCredentials } from './env.js';
 import {
   AccessBlockedError,
   MissingCredentialsError,
+  UnreachableError,
   VerificationRequiredError,
+  WindowClosedError,
 } from './errors.js';
 import type { LoginMethod } from './goodreads-account.js';
 
@@ -33,7 +35,13 @@ export const createSignInHandler =
       if (method !== 'auto' || !shouldFallbackToWindow(error)) throw error;
       try {
         return await signInWithWindow();
-      } catch {
+      } catch (fallbackError) {
+        if (
+          fallbackError instanceof WindowClosedError ||
+          fallbackError instanceof UnreachableError
+        ) {
+          throw fallbackError;
+        }
         throw error;
       }
     }

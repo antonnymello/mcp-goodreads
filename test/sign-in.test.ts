@@ -6,6 +6,7 @@ import {
   MissingCredentialsError,
   UnreachableError,
   VerificationRequiredError,
+  WindowClosedError,
 } from '../src/goodreads/errors.js';
 import { createSignInHandler, type SignInDependencies } from '../src/goodreads/sign-in.js';
 
@@ -84,6 +85,22 @@ describe('createSignInHandler', () => {
 
     await expect(signIn('auto')).rejects.toBe(httpError);
     expect(dependencies.signInWithWindow).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['WindowClosedError', new WindowClosedError()],
+    ['UnreachableError', new UnreachableError()],
+  ])('propagates %s from the browser window during auto fallback', async (_name, windowError) => {
+    const { signIn } = createHandler({
+      signInWithCredentials: async () => {
+        throw new AccessBlockedError('HTTP 202');
+      },
+      signInWithWindow: async () => {
+        throw windowError;
+      },
+    });
+
+    await expect(signIn('auto')).rejects.toBe(windowError);
   });
 
   it.each([

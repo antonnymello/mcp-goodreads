@@ -203,13 +203,21 @@ const fetchWithWafRecovery = async (
   }
   const targetUrl = resolveUrl(response.url, GOODREADS_URL);
   const domain = targetUrl?.hostname ?? 'www.goodreads.com';
-  const token = await solveAwsWafChallenge({ client, html, domain });
+  let token: string | null;
+  try {
+    token = await solveAwsWafChallenge({ client, html, domain });
+  } catch {
+    throw new AccessBlockedError(`HTTP ${response.status}`);
+  }
   if (token === null) {
     throw new AccessBlockedError(`HTTP ${response.status}`);
   }
   await saveWafToken(cookieJar, token);
 
   const isGet = (init?.method ?? 'GET').toUpperCase() === 'GET';
+  if (!isGet && SIGN_IN_PATH_PATTERN.test(pathnameOf(response.url))) {
+    throw new AccessBlockedError(`HTTP ${response.status}`);
+  }
   const retryInit = isGet ? init : { method: 'GET' as const };
   return fetchWithTrustedRedirects(client, response.url, retryInit);
 };

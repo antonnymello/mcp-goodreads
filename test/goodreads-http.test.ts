@@ -550,6 +550,28 @@ describe('signInWithCredentials', () => {
     expect(savedHeader).toContain('aws-waf-token=solved-token');
   });
 
+  it('throws AccessBlockedError when WAF recovery throws unexpectedly during a 202 challenge', async () => {
+    const cookieJar = await createSignedInCookieJar();
+    const { store } = createMemoryCookieStore(cookieJar);
+    const challengeHtml =
+      '<html><script>window.gokuProps={"key":"k","iv":"v","context":"c"};</script><script src="https://abc.token.awswaf.com/abc/def/challenge.js"></script></html>';
+    const reader = await openHttpLibraryReader({
+      cookieStore: store,
+      createClient: () => ({
+        fetch: async (url) => {
+          if (url.includes('token.awswaf.com')) {
+            throw new Error('WAF endpoint failed');
+          }
+          return createResponse({ status: 202, url, body: challengeHtml });
+        },
+      }),
+    });
+
+    await expect(reader.readPage(1)).rejects.toThrow(AccessBlockedError);
+    await reader.close();
+    expect(store.save).not.toHaveBeenCalled();
+  });
+
   it('throws InvalidCredentialsError without leaking credentials when auth error box is returned', async () => {
     const { store } = createMemoryCookieStore();
     const action = () =>
