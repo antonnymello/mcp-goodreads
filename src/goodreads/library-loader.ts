@@ -2,6 +2,8 @@ import type { Book, Library, Shelf } from '../domain/book.js';
 import { UnexpectedPageError } from './errors.js';
 import { parseLibraryPage } from './parse-library-page.js';
 
+const DEFAULT_PAUSE_JITTER_RATIO = 0.25;
+
 export type LibraryPageReader = {
   readPage: (pageNumber: number) => Promise<string>;
   close: () => Promise<void>;
@@ -12,7 +14,22 @@ export type LibraryLoaderOptions = {
   booksPerPage: number;
   maximumPages: number;
   pauseBetweenPagesMs: number;
+  pauseJitterRatio?: number;
+  sleep?: (milliseconds: number) => Promise<void>;
+  random?: () => number;
   onProgress?: (loadedBooks: number) => void;
+};
+
+export const computePagePauseMs = (
+  pauseBetweenPagesMs: number,
+  pauseJitterRatio: number = DEFAULT_PAUSE_JITTER_RATIO,
+  random: () => number = Math.random,
+): number => {
+  if (pauseBetweenPagesMs <= 0) return 0;
+  const clampedRatio = Math.min(1, Math.max(0, pauseJitterRatio));
+  const clampedSample = Math.min(1, Math.max(0, random()));
+  const multiplier = 1 - clampedRatio + 2 * clampedRatio * clampedSample;
+  return Math.round(pauseBetweenPagesMs * multiplier);
 };
 
 // Goodreads may paginate the shelf list, so shelves seen only on books are added to it.
@@ -28,11 +45,20 @@ const mergeShelves = (listedShelves: Shelf[], books: Book[]): Shelf[] => {
   return [...listedShelves, ...missingShelves];
 };
 
-const pause = (milliseconds: number): Promise<void> =>
+const defaultSleep = (milliseconds: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 export const loadLibrary = async (options: LibraryLoaderOptions): Promise<Library> => {
-  const { openReader, booksPerPage, maximumPages, pauseBetweenPagesMs, onProgress } = options;
+  const {
+    openReader,
+    booksPerPage,
+    maximumPages,
+    pauseBetweenPagesMs,
+    pauseJitterRatio = DEFAULT_PAUSE_JITTER_RATIO,
+    sleep = defaultSleep,
+    random = Math.random,
+    onProgress,
+  } = options;
   const reader = await openReader();
   const buildLibrary = (books: Map<string, Book>, shelves: Shelf[], isComplete: boolean) => ({
     books: [...books.values()],
@@ -63,7 +89,8 @@ export const loadLibrary = async (options: LibraryLoaderOptions): Promise<Librar
       (page.totalBooks === null && page.books.length < booksPerPage);
     if (isLastPage || pageNumber >= maximumPages) return buildLibrary(books, shelves, isComplete);
 
-    await pause(pauseBetweenPagesMs);
+    const delayMs = computePagePauseMs(pauseBetweenPagesMs, pauseJitterRatio, random);
+    if (delayMs > 0) await sleep(delayMs);
     return loadFrom(pageNumber + 1, books, shelves);
   };
 

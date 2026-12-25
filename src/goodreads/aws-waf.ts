@@ -23,7 +23,7 @@ const FINGERPRINT_KEY = Buffer.from(
   'hex',
 );
 const SOLUTION_TIME_LIMIT_MS = 10_000;
-// Must match the user agent sent by IMPIT_BROWSER in goodreads-http.ts.
+// Must match the user agent sent by impit-http-client.ts.
 export const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36';
 const SCRYPT_CHALLENGE_TYPE = 'h72f957df656e80ba55f5d8ce2e8c7ccb59687dba3bfb273d54b08a261b2f3002';
@@ -230,8 +230,12 @@ const encryptFingerprint = (fingerprintText: string): string => {
   return `${iv.toString('base64')}::${Buffer.concat([ciphertext, tag]).toString('hex')}`;
 };
 
-const createFingerprint = (userAgent: string): { checksum: string; present: string } => {
-  const timestamp = Date.now();
+const createFingerprint = (
+  userAgent: string,
+  { location, referrer }: { location: string; referrer: string },
+): { checksum: string; present: string } => {
+  const start = Date.now();
+  const elapsed = randomInt(3, 16);
   const histogramBins = Array.from({ length: 256 }, (_value, index) =>
     index === 0 || index === 255 ? randomInt(14473, 16574) : randomInt(0, 41),
   );
@@ -252,7 +256,7 @@ const createFingerprint = (userAgent: string): { checksum: string; present: stri
       formdetector: 1,
       be: 0,
     },
-    start: timestamp,
+    start,
     flashVersion: null,
     plugins: PLUGINS,
     dupedPlugins: [
@@ -260,9 +264,9 @@ const createFingerprint = (userAgent: string): { checksum: string; present: stri
       'Microsoft Edge PDF Viewer WebKit built-in PDF ||1920-1080-1032-24-*-*-*',
     ],
     screenInfo: '1920-1080-1032-24-*-*-*',
-    referrer: '',
+    referrer,
     userAgent,
-    location: '',
+    location,
     webDriver: false,
     capabilities: {
       css: {
@@ -283,7 +287,7 @@ const createFingerprint = (userAgent: string): { checksum: string; present: stri
         video: true,
         webWorker: true,
       },
-      elapsed: 1,
+      elapsed,
     },
     gpu: {
       vendor: GPU_VENDOR,
@@ -325,7 +329,7 @@ const createFingerprint = (userAgent: string): { checksum: string; present: stri
     numForms: 0,
     numFormElements: 0,
     be: { si: false },
-    end: timestamp + 1,
+    end: start + elapsed,
     errors: [],
     version: '2.4.0',
     id: randomUUID(),
@@ -482,8 +486,17 @@ export const solveAwsWafChallenge = async (options: {
   html: string;
   domain?: string;
   userAgent?: string;
+  pageUrl?: string;
+  referrer?: string;
 }): Promise<string> => {
-  const { client, html, domain = 'www.goodreads.com', userAgent = DEFAULT_USER_AGENT } = options;
+  const {
+    client,
+    html,
+    domain = 'www.goodreads.com',
+    userAgent = DEFAULT_USER_AGENT,
+    pageUrl = '',
+    referrer = '',
+  } = options;
   const page = parseWafChallengePage(html);
   if (page === null) throw createWafError('unrecognized challenge page');
 
@@ -493,7 +506,10 @@ export const solveAwsWafChallenge = async (options: {
   const kind = CHALLENGE_KINDS[inputs.challengeType];
   if (kind === undefined) throw createWafError('unknown challenge type');
 
-  const { checksum, present } = createFingerprint(userAgent);
+  const { checksum, present } = createFingerprint(userAgent, {
+    location: pageUrl,
+    referrer,
+  });
   const metadata = {
     challenge: inputs.challenge,
     solution: kind === 'bandwidth' ? null : solveProofOfWork(kind, inputs, checksum),

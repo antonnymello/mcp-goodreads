@@ -159,6 +159,12 @@ describe('createGoodreadsCatalog', () => {
           referer: `${GOODREADS_URL}/`,
         },
       });
+      const autocompleteHeaderKeys = Object.keys(fetchCalls[0]?.init?.headers ?? {}).map((name) =>
+        name.toLowerCase(),
+      );
+      expect(autocompleteHeaderKeys).not.toContain('sec-fetch-user');
+      expect(autocompleteHeaderKeys).not.toContain('origin');
+      expect(new URL(fetchCalls[0]?.init?.headers?.referer ?? '').origin).toBe(GOODREADS_URL);
     });
 
     it('reuses cached search results before TTL expires and refreshes after expiration', async () => {

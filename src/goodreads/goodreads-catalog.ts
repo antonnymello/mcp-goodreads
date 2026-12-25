@@ -7,7 +7,11 @@ import {
   UnexpectedPageError,
   UnreachableError,
 } from './errors.js';
-import { fetchWithTrustedRedirects, GOODREADS_URL } from './goodreads-http.js';
+import {
+  fetchWithTrustedRedirects,
+  GOODREADS_URL,
+  sameOriginFetchHeaders,
+} from './goodreads-http.js';
 import type { HttpClient, HttpClientFactory, HttpResponseLike } from './http-client.js';
 import {
   createConcurrencyLimiter,
@@ -52,11 +56,8 @@ const BOOK_ID_PATTERN = /^\d+$/;
 
 const AUTOCOMPLETE_HEADERS: Record<string, string> = {
   accept: 'application/json, text/javascript, */*; q=0.01',
-  'sec-fetch-site': 'same-origin',
-  'sec-fetch-mode': 'cors',
-  'sec-fetch-dest': 'empty',
+  ...sameOriginFetchHeaders(`${GOODREADS_URL}/`),
   'x-requested-with': 'XMLHttpRequest',
-  referer: `${GOODREADS_URL}/`,
 };
 
 const createTimedCache = <Value>(

@@ -1,4 +1,4 @@
-import { createHash, scryptSync } from 'node:crypto';
+import { createDecipheriv, createHash, scryptSync } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { CookieJar } from 'tough-cookie';
@@ -161,6 +161,51 @@ describe('solveAwsWafChallenge', () => {
       checksum: string;
     };
     expect(digest(`invented-input${checksum}${solution}`, checksum)[0]).toBe(0);
+  });
+
+  it('sends a coherent browser fingerprint with the requested page location and referrer', async () => {
+    const { client, verifyBodies } = createProofOfWorkClient(HASH_CHALLENGE_TYPE, 4);
+    const pageUrl = 'https://www.goodreads.com/review/edit/456';
+    const referrer = 'https://www.goodreads.com/review/list';
+
+    await solveAwsWafChallenge({
+      client,
+      html: CHALLENGE_HTML,
+      pageUrl,
+      referrer,
+    });
+
+    const metadata = JSON.parse(verifyBodies[0] ?? '') as {
+      checksum: string;
+      signals: Array<{ value: { Present: string } }>;
+    };
+    const present = metadata.signals[0]?.value.Present ?? '';
+    const [ivText, encryptedHex] = present.split('::');
+    const encrypted = Buffer.from(encryptedHex ?? '', 'hex');
+    const decipher = createDecipheriv(
+      'aes-256-gcm',
+      Buffer.from('6f71a512b1e035eaab53d8be73120d3fb68a0ca346b9560aab3e5cdf753d5e98', 'hex'),
+      Buffer.from(ivText ?? '', 'base64'),
+    );
+    decipher.setAuthTag(encrypted.subarray(encrypted.length - 16));
+    const plaintext = Buffer.concat([
+      decipher.update(encrypted.subarray(0, encrypted.length - 16)),
+      decipher.final(),
+    ]).toString('utf8');
+    const [, serialized = ''] = plaintext.split('#');
+    const fingerprint = JSON.parse(serialized) as {
+      location: string;
+      referrer: string;
+      start: number;
+      end: number;
+      capabilities: { elapsed: number };
+      webDriver: boolean;
+    };
+    expect(fingerprint.location).toBe(pageUrl);
+    expect(fingerprint.referrer).toBe(referrer);
+    expect(fingerprint.webDriver).toBe(false);
+    expect(fingerprint.end).toBeGreaterThan(fingerprint.start);
+    expect(fingerprint.end - fingerprint.start).toBe(fingerprint.capabilities.elapsed);
   });
 
   it('always sends an eight-character checksum', async () => {

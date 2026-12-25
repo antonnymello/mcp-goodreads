@@ -116,4 +116,44 @@ describe('createImpitClient', () => {
       createImpitClient(new CookieJar()).fetch(url, { signal: abortController.signal }),
     ).rejects.toBe(reason);
   });
+
+  it('keeps navigation headers on GET navigations and strips sec-fetch-user on XHR/fetch requests', async () => {
+    const url = await startLocalServer((request, response) => {
+      response.end(JSON.stringify(request.headers));
+    });
+    const client = createImpitClient(new CookieJar());
+
+    const navigationHeaders = JSON.parse(
+      await (await client.fetch(url, { method: 'GET' })).text(),
+    ) as Record<string, string>;
+    expect(navigationHeaders['sec-fetch-mode']).toBe('navigate');
+    expect(navigationHeaders['sec-fetch-dest']).toBe('document');
+    expect(navigationHeaders['sec-fetch-user']).toBe('?1');
+    expect(navigationHeaders['upgrade-insecure-requests']).toBe('1');
+
+    const origin = new URL(url).origin;
+    const xhrHeaders = JSON.parse(
+      await (
+        await client.fetch(url, {
+          method: 'POST',
+          headers: {
+            'sec-fetch-site': 'same-origin',
+            'sec-fetch-mode': 'cors',
+            'sec-fetch-dest': 'empty',
+            origin,
+            referer: url,
+          },
+          body: 'book_id=456',
+        })
+      ).text(),
+    ) as Record<string, string>;
+    expect(xhrHeaders['sec-fetch-site']).toBe('same-origin');
+    expect(xhrHeaders['sec-fetch-mode']).toBe('cors');
+    expect(xhrHeaders['sec-fetch-dest']).toBe('empty');
+    expect(xhrHeaders.origin).toBe(origin);
+    expect(xhrHeaders.referer).toBe(url);
+    expect(xhrHeaders['sec-fetch-user']).toBeUndefined();
+    expect(xhrHeaders['upgrade-insecure-requests']).toBeUndefined();
+    expect(xhrHeaders.priority).toBeUndefined();
+  });
 });

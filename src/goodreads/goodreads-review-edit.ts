@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { CookieJar } from 'tough-cookie';
 import type { Book } from '../domain/book.js';
 import {
   AccessBlockedError,
@@ -20,7 +21,7 @@ import {
   readFlightStream,
 } from './flight.js';
 import {
-  fetchWithTrustedRedirects,
+  fetchWithWafRecovery,
   GOODREADS_URL,
   hasWafChallenge,
   isSignInPage,
@@ -31,7 +32,8 @@ import {
   readWriteBody,
   resolveUrl,
   type SessionOptions,
-  sendWriteOnce,
+  sameOriginFetchHeaders,
+  sendWriteWithWafRecovery,
 } from './goodreads-http.js';
 import { attribute, findAll, type HtmlNode, parseHtml } from './html.js';
 import type { HttpClient, HttpResponseLike } from './http-client.js';
@@ -106,12 +108,6 @@ const ACTION_REFERENCE_PATTERN =
 const ACTION_NOT_FOUND_HEADER = 'x-nextjs-action-not-found';
 const NEW_SESSION_ID = 'placeholder-read';
 const COMPLETED_STATE = 'COMPLETED';
-const SAME_ORIGIN_HEADERS = {
-  origin: GOODREADS_URL,
-  'sec-fetch-site': 'same-origin',
-  'sec-fetch-mode': 'cors',
-  'sec-fetch-dest': 'empty',
-};
 const RATE_BOOK_MUTATION = `mutation RateBook($input: RateBookInput!) {
   rateBook(input: $input) {
     review {
@@ -350,11 +346,12 @@ export const extractReviewActionHash = (script: string): string | null =>
 
 const discoverActionHash = async (
   client: HttpClient,
+  cookieJar: CookieJar,
   chunkUrls: string[],
   actionName: ServerActionName,
 ): Promise<string> => {
   for (const chunkUrl of chunkUrls) {
-    const response = await fetchWithTrustedRedirects(client, chunkUrl, { method: 'GET' });
+    const response = await fetchWithWafRecovery(client, cookieJar, chunkUrl, { method: 'GET' });
     if (!response.ok) continue;
     const actionHash = extractServerActionHash(await readBodyText(response), actionName);
     if (actionHash !== null) return actionHash;
@@ -371,8 +368,12 @@ const describeUnexpectedBody = (
   return isSignInPage(body) ? new NotSignedInError() : fallback;
 };
 
-const fetchReviewEditPage = async (client: HttpClient, bookId: string): Promise<ReviewEditPage> => {
-  const response = await fetchWithTrustedRedirects(client, reviewEditUrl(bookId), {
+const fetchReviewEditPage = async (
+  client: HttpClient,
+  cookieJar: CookieJar,
+  bookId: string,
+): Promise<ReviewEditPage> => {
+  const response = await fetchWithWafRecovery(client, cookieJar, reviewEditUrl(bookId), {
     method: 'GET',
   });
   const { status } = response;
@@ -507,13 +508,13 @@ export const rateBookViaGraphql = async (
   options: SessionOptions,
 ): Promise<void> => {
   const { client, cookieJar } = await openSignedInSession(options);
-  const response = await sendWriteOnce(client, GRAPHQL_URL, {
+  const response = await sendWriteWithWafRecovery(client, cookieJar, GRAPHQL_URL, {
     method: 'POST',
     headers: {
-      ...SAME_ORIGIN_HEADERS,
+      ...sameOriginFetchHeaders(`${GOODREADS_URL}/`),
+      origin: GOODREADS_URL,
       accept: 'application/json',
       'content-type': 'application/json',
-      referer: `${GOODREADS_URL}/`,
     },
     body: JSON.stringify({
       operationName: 'RateBook',
@@ -530,32 +531,34 @@ export const createReviewActionClient = (options: SessionOptions): ReviewActionC
 
   const findActionHash = async (
     client: HttpClient,
+    cookieJar: CookieJar,
     chunkUrls: string[],
     actionName: ServerActionName,
   ): Promise<string> => {
     const fingerprint = chunkUrls.join('|');
     const cachedAction = cachedActions.get(actionName);
     if (cachedAction?.fingerprint === fingerprint) return cachedAction.actionHash;
-    const actionHash = await discoverActionHash(client, chunkUrls, actionName);
+    const actionHash = await discoverActionHash(client, cookieJar, chunkUrls, actionName);
     cachedActions.set(actionName, { fingerprint, actionHash });
     return actionHash;
   };
 
   const sendPageAction = async (
     client: HttpClient,
+    cookieJar: CookieJar,
     { bookId, chunkUrls, actionName, body, assertAllowed }: PageAction,
   ): Promise<HttpResponseLike> => {
     const url = reviewEditUrl(bookId);
     const postAction = async (currentChunkUrls: string[]): Promise<HttpResponseLike> => {
-      const actionHash = await findActionHash(client, currentChunkUrls, actionName);
-      return sendWriteOnce(client, url, {
+      const actionHash = await findActionHash(client, cookieJar, currentChunkUrls, actionName);
+      return sendWriteWithWafRecovery(client, cookieJar, url, {
         method: 'POST',
         headers: {
-          ...SAME_ORIGIN_HEADERS,
+          ...sameOriginFetchHeaders(url),
+          origin: GOODREADS_URL,
           accept: 'text/x-component',
           'content-type': 'text/plain;charset=UTF-8',
           'next-action': actionHash,
-          referer: url,
         },
         body,
       });
@@ -566,7 +569,7 @@ export const createReviewActionClient = (options: SessionOptions): ReviewActionC
 
     // Next.js sends this header before running anything; the old chunks only hold the old hash, so read the page again.
     cachedActions.delete(actionName);
-    const currentPage = await fetchReviewEditPage(client, bookId);
+    const currentPage = await fetchReviewEditPage(client, cookieJar, bookId);
     assertAllowed?.(currentPage.state);
     const secondResponse = await postAction(currentPage.chunkUrls);
     if (!isActionNotFound(secondResponse)) return secondResponse;
@@ -577,14 +580,14 @@ export const createReviewActionClient = (options: SessionOptions): ReviewActionC
 
   return {
     readEditState: async (bookId) => {
-      const { client } = await openSignedInSession(options);
-      return fetchReviewEditPage(client, bookId);
+      const { client, cookieJar } = await openSignedInSession(options);
+      return fetchReviewEditPage(client, cookieJar, bookId);
     },
 
     submitReview: async (input) => {
       const { bookId, chunkUrls } = input;
       const { client, cookieJar } = await openSignedInSession(options);
-      const response = await sendPageAction(client, {
+      const response = await sendPageAction(client, cookieJar, {
         bookId,
         chunkUrls,
         actionName: 'submitReviewFormAction',
@@ -599,7 +602,7 @@ export const createReviewActionClient = (options: SessionOptions): ReviewActionC
     unshelveBook: async ({ bookId, state, chunkUrls }) => {
       assertRemovalAllowed(state);
       const { client, cookieJar } = await openSignedInSession(options);
-      const response = await sendPageAction(client, {
+      const response = await sendPageAction(client, cookieJar, {
         bookId,
         chunkUrls,
         actionName: 'unshelveBookAction',
