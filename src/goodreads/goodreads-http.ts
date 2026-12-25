@@ -201,16 +201,18 @@ const solveWafChallenge = async (
   client: HttpClient,
   html: string,
   domain: string,
+  pageUrl?: string,
+  referrer?: string,
 ): Promise<string> => {
   try {
-    return await solveAwsWafChallenge({ client, html, domain });
+    return await solveAwsWafChallenge({ client, html, domain, pageUrl, referrer });
   } catch (error) {
     if (error instanceof AccessBlockedError) throw error;
     throw new AccessBlockedError('AWS WAF challenge: could not reach the verification endpoint');
   }
 };
 
-const fetchWithWafRecovery = async (
+export const fetchWithWafRecovery = async (
   client: HttpClient,
   cookieJar: CookieJar,
   url: string,
@@ -225,14 +227,17 @@ const fetchWithWafRecovery = async (
   }
   const targetUrl = resolveUrl(response.url, GOODREADS_URL);
   const domain = targetUrl?.hostname ?? 'www.goodreads.com';
-  const token = await solveWafChallenge(client, html, domain);
+  const referrer = getHeaderValue(init?.headers, 'referer');
+  const token = await solveWafChallenge(client, html, domain, response.url, referrer);
   await saveWafToken(cookieJar, token);
 
-  const isGet = (init?.method ?? 'GET').toUpperCase() === 'GET';
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const isGet = method === 'GET';
   if (!isGet && SIGN_IN_PATH_PATTERN.test(pathnameOf(response.url))) {
     throw new AccessBlockedError(`HTTP ${response.status}`);
   }
-  const retryInit = isGet ? init : { method: 'GET' as const };
+  const retryInit =
+    isGet || response.url !== url ? (isGet ? init : { method: 'GET' as const }) : init;
   return fetchWithTrustedRedirects(client, response.url, retryInit);
 };
 
@@ -292,6 +297,13 @@ const navigationHeaders = (
     referer: refererUrl,
   };
 };
+
+export const sameOriginFetchHeaders = (refererUrl: string): Record<string, string> => ({
+  referer: refererUrl,
+  'sec-fetch-site': 'same-origin',
+  'sec-fetch-mode': 'cors',
+  'sec-fetch-dest': 'empty',
+});
 
 const findEmailSignInUrl = (document: HtmlNode, baseUrl: string): string | null => {
   const links = findAll(document, 'a[href*="/ap/signin"]');
@@ -395,6 +407,40 @@ export const sendWriteOnce = async (
   if (!REDIRECT_STATUSES.has(response.status)) return response;
   if (isSignInRedirect(response, url)) throw new NotSignedInError();
   throw new WriteOutcomeUnknownError();
+};
+
+const bufferResponseBody = (response: HttpResponseLike, body: string): HttpResponseLike => ({
+  status: response.status,
+  ok: response.ok,
+  url: response.url,
+  headers: response.headers,
+  text: async () => body,
+});
+
+export const sendWriteWithWafRecovery = async (
+  client: HttpClient,
+  cookieJar: CookieJar,
+  url: string,
+  init: HttpRequestInit,
+): Promise<HttpResponseLike> => {
+  const response = await sendWriteOnce(client, url, init);
+  if (response.status !== 202) return response;
+
+  let body: string;
+  try {
+    body = await response.text();
+  } catch {
+    throw new WriteOutcomeUnknownError();
+  }
+  if (!isAwsWafChallengePage(body)) return bufferResponseBody(response, body);
+
+  // A verified WAF challenge page means the edge intercepted the write; replay it once with a fresh token.
+  const targetUrl = resolveUrl(response.url, GOODREADS_URL);
+  const domain = targetUrl?.hostname ?? 'www.goodreads.com';
+  const referrer = getHeaderValue(init.headers, 'referer');
+  const token = await solveWafChallenge(client, body, domain, response.url, referrer);
+  await saveWafToken(cookieJar, token);
+  return sendWriteOnce(client, url, init);
 };
 
 export const readWriteBody = async (response: HttpResponseLike): Promise<string> => {
@@ -573,7 +619,7 @@ export const moveBookToShelf = async (
   const bookId = normalizeBookId(rawBookId);
   const { client, cookieJar } = await openSignedInSession(options);
 
-  const shelfPageResponse = await fetchWithTrustedRedirects(client, TO_READ_SHELF_URL, {
+  const shelfPageResponse = await fetchWithWafRecovery(client, cookieJar, TO_READ_SHELF_URL, {
     method: 'GET',
   });
   if (isSignInUrl(shelfPageResponse.url) || shelfPageResponse.status === 401) {
@@ -601,16 +647,13 @@ export const moveBookToShelf = async (
     name: shelf,
   });
 
-  const postResponse = await sendWriteOnce(client, ADD_TO_SHELF_URL, {
+  const postResponse = await sendWriteWithWafRecovery(client, cookieJar, ADD_TO_SHELF_URL, {
     method: 'POST',
     headers: {
+      ...sameOriginFetchHeaders(shelfPageResponse.url),
       accept: 'text/javascript, text/html, application/xml, text/xml, */*',
       'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
       origin: GOODREADS_URL,
-      referer: shelfPageResponse.url,
-      'sec-fetch-site': 'same-origin',
-      'sec-fetch-mode': 'cors',
-      'sec-fetch-dest': 'empty',
       'x-csrf-token': csrfToken,
       'x-requested-with': 'XMLHttpRequest',
     },

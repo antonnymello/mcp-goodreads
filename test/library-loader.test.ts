@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { UnexpectedPageError } from '../src/goodreads/errors.js';
-import { type LibraryLoaderOptions, loadLibrary } from '../src/goodreads/library-loader.js';
+import {
+  computePagePauseMs,
+  type LibraryLoaderOptions,
+  loadLibrary,
+} from '../src/goodreads/library-loader.js';
 import { libraryPageHtml } from './support/library-page-html.js';
 
 const createFakeReader = (pages: string[]) => ({
@@ -121,5 +125,80 @@ describe('loadLibrary', () => {
 
     await expect(load(reader)).rejects.toThrow('Unexpected request for page 1');
     expect(reader.close).toHaveBeenCalledOnce();
+  });
+
+  it('applies deterministic injectable jitter between pages without waiting after the last page', async () => {
+    const reader = createFakeReader([
+      libraryPageHtml({ reviewIds: ['1', '2'], totalBooks: 7 }),
+      libraryPageHtml({ reviewIds: ['3', '4'], totalBooks: 7 }),
+      libraryPageHtml({ reviewIds: ['5', '6'], totalBooks: 7 }),
+      libraryPageHtml({ reviewIds: ['7'], totalBooks: 7 }),
+    ]);
+    const sleepCalls: number[] = [];
+    const samples = [0, 0.5, 1];
+    const sleep = vi.fn(async (milliseconds: number) => {
+      sleepCalls.push(milliseconds);
+    });
+    const random = vi.fn(() => samples.shift() ?? 0.5);
+
+    const library = await load(reader, {
+      pauseBetweenPagesMs: 1_000,
+      sleep,
+      random,
+    });
+
+    expect(library.isComplete).toBe(true);
+    expect(sleepCalls).toEqual([750, 1_000, 1_250]);
+    expect(random).toHaveBeenCalledTimes(3);
+  });
+
+  it('supports zero jitter ratio and skips sleeping on single-page or zero-pause loads', async () => {
+    const multiPageReader = createFakeReader([
+      libraryPageHtml({ reviewIds: ['1', '2'], totalBooks: 3 }),
+      libraryPageHtml({ reviewIds: ['3'], totalBooks: 3 }),
+    ]);
+    const multiSleep = vi.fn(async () => undefined);
+
+    await load(multiPageReader, {
+      pauseBetweenPagesMs: 800,
+      pauseJitterRatio: 0,
+      sleep: multiSleep,
+      random: () => 0,
+    });
+    expect(multiSleep).toHaveBeenCalledWith(800);
+
+    const singlePageReader = createFakeReader([
+      libraryPageHtml({ reviewIds: ['1'], totalBooks: 1 }),
+    ]);
+    const singleSleep = vi.fn(async () => undefined);
+    await load(singlePageReader, {
+      pauseBetweenPagesMs: 1_000,
+      sleep: singleSleep,
+      random: () => 0.5,
+    });
+    expect(singleSleep).not.toHaveBeenCalled();
+
+    const zeroPauseReader = createFakeReader([
+      libraryPageHtml({ reviewIds: ['1', '2'], totalBooks: 3 }),
+      libraryPageHtml({ reviewIds: ['3'], totalBooks: 3 }),
+    ]);
+    const zeroSleep = vi.fn(async () => undefined);
+    await load(zeroPauseReader, {
+      pauseBetweenPagesMs: 0,
+      sleep: zeroSleep,
+      random: () => 0.5,
+    });
+    expect(zeroSleep).not.toHaveBeenCalled();
+  });
+});
+
+describe('computePagePauseMs', () => {
+  it('returns zero for non-positive pause and clamps ratio and random sample bounds', () => {
+    expect(computePagePauseMs(0, 0.25, () => 0.5)).toBe(0);
+    expect(computePagePauseMs(-500, 0.25, () => 0.5)).toBe(0);
+    expect(computePagePauseMs(1_000, 0.25, () => -1)).toBe(750);
+    expect(computePagePauseMs(1_000, 0.25, () => 2)).toBe(1_250);
+    expect(computePagePauseMs(1_000, -0.5, () => 0)).toBe(1_000);
+    expect(computePagePauseMs(1_000, 2, () => 1)).toBe(2_000);
   });
 });

@@ -1113,7 +1113,7 @@ describe('addBookToWantToRead', () => {
     expect(rejectedStore.save).not.toHaveBeenCalled();
   });
 
-  it.each([202, 403, 429, 500, 503])(
+  it.each([403, 429, 500, 503])(
     'blocks on HTTP %i from GET and reports an unknown outcome from POST without retrying',
     async (status) => {
       const cookieJar = await createSignedInCookieJar();
@@ -1145,6 +1145,82 @@ describe('addBookToWantToRead', () => {
       expect(postStore.save).not.toHaveBeenCalled();
     },
   );
+
+  it('blocks on HTTP 202 from GET and treats a 202 POST that is not a WAF challenge as unknown', async () => {
+    const cookieJar = await createSignedInCookieJar();
+    const { store: getStore } = createMemoryCookieStore(cookieJar);
+    await expect(
+      addBookToWantToRead('456', {
+        cookieStore: getStore,
+        createClient: () => ({
+          fetch: async (url) => createResponse({ status: 202, url, body: 'busy' }),
+        }),
+      }),
+    ).rejects.toThrow(AccessBlockedError);
+
+    const { store: postStore } = createMemoryCookieStore(cookieJar);
+    const fetchMock = vi.fn<HttpClient['fetch']>(async (url) =>
+      url === TO_READ_SHELF_URL
+        ? createResponse({ url, body: TO_READ_META_CSRF_HTML })
+        : createResponse({ status: 202, url, body: 'busy' }),
+    );
+    await expect(
+      addBookToWantToRead('456', {
+        cookieStore: postStore,
+        createClient: () => ({ fetch: fetchMock }),
+      }),
+    ).rejects.toThrow(WriteOutcomeUnknownError);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(postStore.save).not.toHaveBeenCalled();
+  });
+
+  it('solves an AWS WAF challenge on POST, saves the token and replays the same write once', async () => {
+    const cookieJar = await createSignedInCookieJar();
+    const { store, savedJars } = createMemoryCookieStore(cookieJar);
+    const postRequests: HttpRequestInit[] = [];
+    const fetchMock = vi.fn<HttpClient['fetch']>(async (url, init) => {
+      if (url === TO_READ_SHELF_URL) {
+        return createResponse({ url, body: TO_READ_META_CSRF_HTML });
+      }
+      if (url === ADD_TO_SHELF_URL) {
+        postRequests.push(init ?? {});
+        return postRequests.length === 1
+          ? createResponse({ status: 202, url, body: WAF_CHALLENGE_HTML })
+          : createResponse({ status: 200, url, body: '{"status":"ok"}' });
+      }
+      if (url === `${WAF_ENDPOINT}/challenge.js`) {
+        return createResponse({ url, body: WAF_CHALLENGE_SCRIPT });
+      }
+      if (url === `${WAF_ENDPOINT}/inputs?client=browser&v=20261224`) {
+        return createResponse({
+          url,
+          body: JSON.stringify({
+            challenge: { input: 'invented-challenge', region: 'sa-east-1' },
+            challenge_type: 'ha9faaffd31b4d5ede2a2e19d2d7fd525f66fee61911511960dcbb52d3c48ce25',
+            difficulty: 3,
+          }),
+        });
+      }
+      if (url === `${WAF_ENDPOINT}/mp_verify?region=sa-east-1`) {
+        return createResponse({
+          url,
+          body: JSON.stringify({ token: 'solved-token', inputs: null }),
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    await addBookToWantToRead('456', {
+      cookieStore: store,
+      createClient: () => ({ fetch: fetchMock }),
+    });
+
+    expect(postRequests).toHaveLength(2);
+    expect(postRequests[1]).toEqual(postRequests[0]);
+    const savedHeader = savedJars[0]?.getCookieStringSync(ADD_TO_SHELF_URL);
+    expect(savedHeader).toContain('aws-waf-token=solved-token');
+    expect(store.save).toHaveBeenCalledOnce();
+  });
 
   it('throws UnreachableError on network error', async () => {
     const cookieJar = await createSignedInCookieJar();
@@ -1268,5 +1344,65 @@ describe('addBookToWantToRead', () => {
       expect(String(error)).not.toContain('meta-csrf-123');
       expect(store.save).not.toHaveBeenCalled();
     }
+  });
+
+  it('sends coherent XHR/CORS headers without sec-fetch-user on add_to_shelf POST and navigation headers on library GETs', async () => {
+    const headerKeysLower = (headers: HttpRequestInit['headers']): string[] =>
+      Object.keys(headers ?? {}).map((name) => name.toLowerCase());
+
+    const { store } = createMemoryCookieStore(await createSignedInCookieJar());
+    const shelfCalls: Array<{ url: string; init?: HttpRequestInit }> = [];
+    await moveBookToShelf('456', 'currently-reading', {
+      cookieStore: store,
+      createClient: () => ({
+        fetch: async (url, init) => {
+          shelfCalls.push({ url, init });
+          return createResponse({
+            url,
+            body: url === TO_READ_SHELF_URL ? TO_READ_META_CSRF_HTML : '{}',
+          });
+        },
+      }),
+    });
+
+    const [shelfGet, shelfPost] = shelfCalls;
+    expect(shelfGet?.init?.method).toBe('GET');
+    expect(headerKeysLower(shelfGet?.init?.headers)).not.toContain('x-requested-with');
+    expect(shelfPost?.init?.method).toBe('POST');
+    expect(shelfPost?.init?.headers).toMatchObject({
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-dest': 'empty',
+      origin: GOODREADS_URL,
+      referer: TO_READ_SHELF_URL,
+      'x-requested-with': 'XMLHttpRequest',
+    });
+    expect(headerKeysLower(shelfPost?.init?.headers)).not.toContain('sec-fetch-user');
+    expect(headerKeysLower(shelfPost?.init?.headers)).not.toContain('upgrade-insecure-requests');
+    expect(new URL(shelfPost?.init?.headers?.referer ?? '').origin).toBe(
+      shelfPost?.init?.headers?.origin,
+    );
+
+    const libraryCalls: Array<{ url: string; init?: HttpRequestInit }> = [];
+    const reader = await openHttpLibraryReader({
+      cookieStore: store,
+      createClient: () => ({
+        fetch: async (url, init) => {
+          libraryCalls.push({ url, init });
+          return createResponse({ url, body: LIBRARY_HTML });
+        },
+      }),
+    });
+    await reader.readPage(1);
+    await reader.readPage(2);
+    await reader.close();
+
+    expect(libraryCalls[0]?.init?.method).toBe('GET');
+    expect(headerKeysLower(libraryCalls[0]?.init?.headers)).not.toContain('x-requested-with');
+    expect(libraryCalls[1]?.init?.headers).toEqual({
+      'sec-fetch-site': 'same-origin',
+      referer: libraryUrl(1),
+    });
+    expect(headerKeysLower(libraryCalls[1]?.init?.headers)).not.toContain('origin');
   });
 });

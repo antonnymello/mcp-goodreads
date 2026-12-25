@@ -434,6 +434,43 @@ describe('submitReview', () => {
     expect(store.save).toHaveBeenCalledTimes(2);
   });
 
+  it('solves a WAF challenge on the action POST and replays the same request once', async () => {
+    const wafEndpoint = 'https://abc.def.sa-east-1.token.awswaf.com/abc/def/ghi';
+    const wafChallengeHtml = `<html><head><script>window.gokuProps={"key":"k","iv":"v","context":"c"};</script><script src="${wafEndpoint}/challenge.js"></script></head></html>`;
+    const wafChallengeScript = `var config={'apiVersion':function(){return '20261224';},'networkBandwidthSizes':function(){return '1024,10240';}};`;
+    const posts: HttpRequestInit[] = [];
+    const { client, store } = await createHarness((url, init) => {
+      if (url === `${wafEndpoint}/challenge.js`) return response(url, wafChallengeScript);
+      if (url === `${wafEndpoint}/inputs?client=browser&v=20261224`) {
+        return response(
+          url,
+          JSON.stringify({
+            challenge: { input: 'invented-challenge', region: 'sa-east-1' },
+            challenge_type: 'h7b0c470f0cfe3a80a9e26526ad185f484f6817d0832712a4a37a908786a6a67f',
+            difficulty: 1,
+          }),
+        );
+      }
+      if (url === `${wafEndpoint}/verify`) {
+        return response(url, JSON.stringify({ token: 'solved-token' }));
+      }
+      if (init?.method === 'POST') {
+        posts.push(init);
+        return posts.length === 1
+          ? response(EDIT_URL, wafChallengeHtml, { status: 202 })
+          : response(EDIT_URL, SAVED_BODY);
+      }
+      if (url === CHUNK_B) return response(url, actionScript(NEW_HASH));
+      return response(url, 'nothing');
+    });
+
+    await client.submitReview(submitInput);
+
+    expect(posts).toHaveLength(2);
+    expect(posts[1]).toEqual(posts[0]);
+    expect(store.save).toHaveBeenCalledOnce();
+  });
+
   it('fails before writing when no chunk has the action', async () => {
     const { client, requestsTo } = await createHarness((url) => response(url, 'nothing'));
 
@@ -823,6 +860,19 @@ describe('rateBook', () => {
     await client.rateBook(input);
 
     const [post] = requestsTo(GRAPHQL_URL, 'POST');
+    expect(post?.[1]?.headers).toEqual({
+      accept: 'application/json',
+      'content-type': 'application/json',
+      origin: GOODREADS_URL,
+      referer: `${GOODREADS_URL}/`,
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-dest': 'empty',
+    });
+    expect(Object.keys(post?.[1]?.headers ?? {}).map((name) => name.toLowerCase())).not.toContain(
+      'sec-fetch-user',
+    );
+    expect(new URL(post?.[1]?.headers?.referer ?? '').origin).toBe(post?.[1]?.headers?.origin);
     expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({
       operationName: 'RateBook',
       query: expect.stringContaining('rateBook(input: $input)'),
